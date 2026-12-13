@@ -52,6 +52,30 @@ const SECTION_TITLES: Record<NavSection, string> = {
   settings: 'Settings',
 };
 
+function KwartaKoLogo() {
+  return (
+    <div className="flex items-center gap-2.5">
+      <svg
+        width="34"
+        height="34"
+        viewBox="0 0 36 36"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        aria-hidden="true"
+        className="shrink-0 shadow-xs"
+      >
+        <rect width="36" height="36" rx="8" fill="#00A651" />
+        <path d="M10 8H13V16.5L19.5 8H23.5L16 17.5L24 28H20L13 18.5V28H10V8Z" fill="white" />
+        <rect x="11.5" y="13" width="5.5" height="1.75" fill="#00A651" rx="0.5" />
+        <rect x="11.5" y="16.5" width="5.5" height="1.75" fill="#00A651" rx="0.5" />
+      </svg>
+      <span className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+        Kwarta<span className="text-[#00A651]">Ko</span>
+      </span>
+    </div>
+  );
+}
+
 export function Layout({
   activeSection,
   onNavigate,
@@ -96,9 +120,9 @@ export function Layout({
               e.preventDefault();
               handleSelectNav('dashboard');
             }}
-            className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
+            className="focus:outline-hidden rounded-lg"
           >
-            PesoLedger
+            <KwartaKoLogo />
           </a>
         </div>
 
@@ -120,7 +144,7 @@ export function Layout({
                 aria-current={isActive ? 'page' : undefined}
                 className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium whitespace-nowrap ${
                   isActive
-                    ? 'bg-teal-700 text-white dark:bg-teal-600 dark:text-white'
+                    ? 'bg-[#00A651] text-white dark:bg-[#00A651] dark:text-white shadow-xs'
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
                 }`}
               >
@@ -165,9 +189,16 @@ export function Layout({
           />
           <aside className="relative z-10 w-72 max-w-[85vw] bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col h-full">
             <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
-              <span className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                PesoLedger
-              </span>
+              <a
+                href="#dashboard"
+                onClick={(e) => {
+                  e.preventDefault();
+                  handleSelectNav('dashboard');
+                }}
+                className="focus:outline-hidden rounded-lg"
+              >
+                <KwartaKoLogo />
+              </a>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -195,7 +226,7 @@ export function Layout({
                     aria-current={isActive ? 'page' : undefined}
                     className={`w-full flex items-center justify-between px-3 py-3 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
                       isActive
-                        ? 'bg-teal-700 text-white dark:bg-teal-600'
+                        ? 'bg-[#00A651] text-white dark:bg-[#00A651] shadow-xs'
                         : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
                     }`}
                   >
