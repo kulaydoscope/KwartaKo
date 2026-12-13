@@ -7,6 +7,16 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
+import { serverTimestamp } from 'firebase/firestore';
 import type {
   AppBackupPayload,
   AppPreferences,
@@ -26,6 +36,25 @@ import {
   financeStorage,
   readCachedTheme,
 } from '../services/storage';
+import { auth, formatAuthError, googleProvider } from '../services/firebase';
+import {
+  buildCategoryPayload,
+  buildDeliveryPayload,
+  buildFutureExpensePayload,
+  buildTransactionPayload,
+  commitCloudBatch,
+  deleteCategoryFromCloud,
+  deleteTransactionFromCloud,
+  ensureUserProfile,
+  migrateLocalDataToCloud,
+  sanitizeFirestoreId,
+  saveCategoryToCloud,
+  savePreferencesToCloud,
+  saveTransactionToCloud,
+  subscribeToUserCloudData,
+  type BatchWriteOperation,
+  type LocalMigrationData,
+} from '../services/cloudSync';
 import { buildLinkedExpenseFromDelivery } from '../utils/deliveryLogic';
 import {
   buildActualExpenseFromFutureExpense,
@@ -74,7 +103,16 @@ export interface AmountTargetRegistration {
   setAmount: (val: string) => void;
 }
 
+export interface PendingLocalMigrationSummary {
+  transactionsCount: number;
+  futureExpensesCount: number;
+  deliveriesCount: number;
+  customCategoriesCount: number;
+  data: LocalMigrationData;
+}
+
 const CALC_MODE_STORAGE_KEY = 'peso_ledger_calc_mode';
+const MIGRATED_UID_PREFIX = 'kwartako_migrated_uid_';
 
 function readInitialCalcMode(): CalculatorWindowMode {
   try {
@@ -86,8 +124,44 @@ function readInitialCalcMode(): CalculatorWindowMode {
   return 'minimized';
 }
 
+function isUidMigrated(uid: string): boolean {
+  try {
+    return localStorage.getItem(`${MIGRATED_UID_PREFIX}${uid}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markUidMigrated(uid: string): void {
+  try {
+    localStorage.setItem(`${MIGRATED_UID_PREFIX}${uid}`, '1');
+  } catch {
+    // Ignore
+  }
+}
+
 interface FinanceContextValue {
+  authReady: boolean;
+  user: User | null;
   isLoading: boolean;
+  isSyncing: boolean;
+  isOnline: boolean;
+  syncError: string | null;
+  clearSyncError: () => void;
+  migrationNotice: string | null;
+  clearMigrationNotice: () => void;
+  pendingLocalMigration: PendingLocalMigrationSummary | null;
+  confirmMergeLocalMigration: () => Promise<void>;
+  dismissLocalMigration: () => void;
+  localBackupCount: number;
+  signInWithGoogle: () => Promise<{ ok: boolean; error?: string }>;
+  signInWithEmail: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  registerWithEmail: (
+    email: string,
+    password: string,
+    displayName: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  signOutAccount: () => Promise<void>;
   todayIso: string;
   transactions: TransactionRecord[];
   deliveries: DeliveryRecord[];
@@ -152,11 +226,23 @@ function resolveEffectiveLinkMode(input: {
 }
 
 export function FinanceProvider({ children }: { children: React.ReactNode }) {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [isOnline, setIsOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [migrationNotice, setMigrationNotice] = useState<string | null>(null);
+  const [pendingLocalMigration, setPendingLocalMigration] =
+    useState<PendingLocalMigrationSummary | null>(null);
+  const [localBackupCount, setLocalBackupCount] = useState(0);
+
   const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
   const [futureExpenses, setFutureExpenses] = useState<FutureExpenseRecord[]>([]);
-  const [categories, setCategories] = useState<CategoryItem[]>(() => buildDefaultCategories());
+  const [customCategories, setCustomCategories] = useState<CategoryItem[]>([]);
   const [preferences, setPreferences] = useState<AppPreferences>(() => ({
     theme: readCachedTheme(),
     monthlyBudgetCentavos: null,
@@ -166,6 +252,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const [todayIso, setTodayIso] = useState(() => getManilaTodayISO());
+
+  const defaultCategories = useMemo(() => buildDefaultCategories(), []);
+  const categories = useMemo(
+    () => [...defaultCategories, ...customCategories],
+    [defaultCategories, customCategories]
+  );
 
   // Amount target registry for Floating Calculator "Use Result"
   const targetsRef = useRef<Map<string, AmountTargetRegistration>>(new Map());
@@ -197,7 +289,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           message: 'Open an Income, Expense, or Future Expense form to insert this amount.',
         };
       }
-      // Prefer highest priority target (e.g. open modal > page form), breaking ties by last focused
       const maxPriority = Math.max(...targets.map((t) => t.priority));
       const topTargets = targets.filter((t) => t.priority === maxPriority);
       const focused = topTargets.find((t) => t.id === lastFocusedTargetIdRef.current);
@@ -218,6 +309,21 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    applyThemeToDom(preferences.theme);
+  }, [preferences.theme]);
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
     const interval = setInterval(() => {
       const next = getManilaTodayISO();
       setTodayIso((prev) => (prev === next ? prev : next));
@@ -225,37 +331,370 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(interval);
   }, []);
 
+  // Inspect pre-existing local IndexedDB records for migration notice
   useEffect(() => {
     let active = true;
-    financeStorage.loadAll().then((loaded) => {
-      if (!active) return;
-      setTransactions(loaded.transactions);
-      setDeliveries(loaded.deliveries);
-      setFutureExpenses(loaded.futureExpenses);
-      setCategories(loaded.categories);
-      setPreferences(loaded.preferences);
-      applyThemeToDom(loaded.preferences.theme);
-      setIsLoading(false);
-    });
+    financeStorage
+      .loadAll()
+      .then((local) => {
+        if (!active) return;
+        const customCats = local.categories.filter((c) => !c.isDefault);
+        const total =
+          local.transactions.length +
+          local.futureExpenses.length +
+          local.deliveries.length +
+          customCats.length;
+        setLocalBackupCount(total);
+      })
+      .catch(() => {
+        // Ignore
+      });
     return () => {
       active = false;
     };
   }, []);
 
-  const persistTransactions = useCallback((next: TransactionRecord[]) => {
-    setTransactions(next);
-    void financeStorage.saveTransactions(next);
+  // Auth Readiness Gate
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
+        setTransactions([]);
+        setDeliveries([]);
+        setFutureExpenses([]);
+        setCustomCategories([]);
+        setPendingLocalMigration(null);
+        setSyncError(null);
+        setIsLoading(false);
+      }
+    });
+    return () => unsubscribe();
   }, []);
 
-  const persistDeliveries = useCallback((next: DeliveryRecord[]) => {
-    setDeliveries(next);
-    void financeStorage.saveDeliveries(next);
+  // Real-Time Cloud Firestore Sync + Safe Non-Destructive Local Migration
+  useEffect(() => {
+    if (!authReady || !user) return;
+
+    let active = true;
+    let unsubCloud: (() => void) | null = null;
+    let migrationChecked = false;
+
+    const loadedFlags = {
+      tx: false,
+      fe: false,
+      del: false,
+      cat: false,
+      pref: false,
+    };
+
+    const latestCloud: {
+      tx: TransactionRecord[];
+      fe: FutureExpenseRecord[];
+      del: DeliveryRecord[];
+      cat: CategoryItem[];
+      hasPrefDoc: boolean;
+    } = {
+      tx: [],
+      fe: [],
+      del: [],
+      cat: [],
+      hasPrefDoc: false,
+    };
+
+    const pendingFlags = {
+      tx: false,
+      fe: false,
+      del: false,
+      cat: false,
+      pref: false,
+    };
+
+    const refreshSyncFlag = () => {
+      setIsSyncing(
+        pendingFlags.tx ||
+          pendingFlags.fe ||
+          pendingFlags.del ||
+          pendingFlags.cat ||
+          pendingFlags.pref
+      );
+    };
+
+    const checkFinishInitialLoadAndMigration = async () => {
+      if (
+        !loadedFlags.tx ||
+        !loadedFlags.fe ||
+        !loadedFlags.del ||
+        !loadedFlags.cat ||
+        !loadedFlags.pref
+      ) {
+        return;
+      }
+
+      if (active) {
+        setIsLoading(false);
+      }
+
+      if (migrationChecked || isUidMigrated(user.uid)) return;
+      migrationChecked = true;
+
+      try {
+        const local = await financeStorage.loadAll();
+        if (!active) return;
+
+        const existingCloud = {
+          transactionIds: new Set(latestCloud.tx.map((t) => sanitizeFirestoreId(t.id))),
+          futureExpenseIds: new Set(latestCloud.fe.map((f) => sanitizeFirestoreId(f.id))),
+          deliveryIds: new Set(latestCloud.del.map((d) => sanitizeFirestoreId(d.id))),
+          categoryIds: new Set(latestCloud.cat.map((c) => sanitizeFirestoreId(c.id))),
+          hasPreferencesDoc: latestCloud.hasPrefDoc,
+        };
+
+        const unmigratedTx = local.transactions.filter(
+          (t) => !existingCloud.transactionIds.has(sanitizeFirestoreId(t.id))
+        );
+        const unmigratedFe = local.futureExpenses.filter(
+          (f) => !existingCloud.futureExpenseIds.has(sanitizeFirestoreId(f.id))
+        );
+        const unmigratedDel = local.deliveries.filter(
+          (d) => !existingCloud.deliveryIds.has(sanitizeFirestoreId(d.id))
+        );
+        const unmigratedCustomCats = local.categories.filter(
+          (c) => !c.isDefault && !existingCloud.categoryIds.has(sanitizeFirestoreId(c.id))
+        );
+        const hasBudgetToMigrate =
+          !existingCloud.hasPreferencesDoc &&
+          Boolean(local.preferences.monthlyBudgetCentavos && local.preferences.monthlyBudgetCentavos > 0);
+
+        const totalNewLocal =
+          unmigratedTx.length +
+          unmigratedFe.length +
+          unmigratedDel.length +
+          unmigratedCustomCats.length;
+
+        if (totalNewLocal === 0 && !hasBudgetToMigrate) {
+          markUidMigrated(user.uid);
+          return;
+        }
+
+        const cloudHasExistingRecords =
+          latestCloud.tx.length > 0 ||
+          latestCloud.fe.length > 0 ||
+          latestCloud.del.length > 0 ||
+          latestCloud.cat.length > 0;
+
+        const migrationPayload: LocalMigrationData = {
+          transactions: unmigratedTx,
+          futureExpenses: unmigratedFe,
+          deliveries: unmigratedDel,
+          customCategories: unmigratedCustomCats,
+          preferences: local.preferences,
+        };
+
+        if (!cloudHasExistingRecords) {
+          const result = await migrateLocalDataToCloud(user.uid, migrationPayload, existingCloud);
+          if (!active) return;
+          markUidMigrated(user.uid);
+          const migratedCount =
+            result.migratedTransactions +
+            result.migratedFutureExpenses +
+            result.migratedDeliveries +
+            result.migratedCategories;
+          if (migratedCount > 0) {
+            setMigrationNotice(
+              `Safely synced ${migratedCount} existing local record${
+                migratedCount === 1 ? '' : 's'
+              } to your cloud account.`
+            );
+          }
+        } else {
+          setPendingLocalMigration({
+            transactionsCount: unmigratedTx.length,
+            futureExpensesCount: unmigratedFe.length,
+            deliveriesCount: unmigratedDel.length,
+            customCategoriesCount: unmigratedCustomCats.length,
+            data: migrationPayload,
+          });
+        }
+      } catch (err) {
+        if (!active) return;
+        setSyncError(err instanceof Error ? err.message : 'Failed to check local migration.');
+      }
+    };
+
+    setIsLoading(true);
+    setSyncError(null);
+
+    ensureUserProfile(user)
+      .then(() => {
+        if (!active) return;
+        unsubCloud = subscribeToUserCloudData(user.uid, {
+          onTransactions: (items, pending) => {
+            if (!active) return;
+            latestCloud.tx = items;
+            loadedFlags.tx = true;
+            pendingFlags.tx = pending;
+            setTransactions(items);
+            refreshSyncFlag();
+            void checkFinishInitialLoadAndMigration();
+          },
+          onFutureExpenses: (items, pending) => {
+            if (!active) return;
+            latestCloud.fe = items;
+            loadedFlags.fe = true;
+            pendingFlags.fe = pending;
+            setFutureExpenses(items);
+            refreshSyncFlag();
+            void checkFinishInitialLoadAndMigration();
+          },
+          onDeliveries: (items, pending) => {
+            if (!active) return;
+            latestCloud.del = items;
+            loadedFlags.del = true;
+            pendingFlags.del = pending;
+            setDeliveries(items);
+            refreshSyncFlag();
+            void checkFinishInitialLoadAndMigration();
+          },
+          onCustomCategories: (items, pending) => {
+            if (!active) return;
+            latestCloud.cat = items;
+            loadedFlags.cat = true;
+            pendingFlags.cat = pending;
+            setCustomCategories(items);
+            refreshSyncFlag();
+            void checkFinishInitialLoadAndMigration();
+          },
+          onPreferences: (prefs, pending) => {
+            if (!active) return;
+            latestCloud.hasPrefDoc = prefs !== null;
+            loadedFlags.pref = true;
+            pendingFlags.pref = pending;
+            if (prefs) {
+              setPreferences((prev) => ({
+                theme: prefs.theme ?? prev.theme,
+                monthlyBudgetCentavos:
+                  prefs.monthlyBudgetCentavos !== undefined
+                    ? prefs.monthlyBudgetCentavos
+                    : prev.monthlyBudgetCentavos,
+              }));
+            }
+            refreshSyncFlag();
+            void checkFinishInitialLoadAndMigration();
+          },
+          onError: (err) => {
+            if (!active) return;
+            setSyncError(err.message);
+            setIsLoading(false);
+          },
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setSyncError(err instanceof Error ? err.message : 'Failed to connect to cloud account.');
+        setIsLoading(false);
+      });
+
+    return () => {
+      active = false;
+      if (unsubCloud) unsubCloud();
+    };
+  }, [authReady, user]);
+
+  const confirmMergeLocalMigration = useCallback(async () => {
+    if (!user || !pendingLocalMigration) return;
+    setSyncError(null);
+    try {
+      const existingCloud = {
+        transactionIds: new Set(transactions.map((t) => sanitizeFirestoreId(t.id))),
+        futureExpenseIds: new Set(futureExpenses.map((f) => sanitizeFirestoreId(f.id))),
+        deliveryIds: new Set(deliveries.map((d) => sanitizeFirestoreId(d.id))),
+        categoryIds: new Set(customCategories.map((c) => sanitizeFirestoreId(c.id))),
+        hasPreferencesDoc: true,
+      };
+      const result = await migrateLocalDataToCloud(
+        user.uid,
+        pendingLocalMigration.data,
+        existingCloud
+      );
+      markUidMigrated(user.uid);
+      setPendingLocalMigration(null);
+      const count =
+        result.migratedTransactions +
+        result.migratedFutureExpenses +
+        result.migratedDeliveries +
+        result.migratedCategories;
+      setMigrationNotice(
+        `Merged ${count} local record${count === 1 ? '' : 's'} into your cloud account.`
+      );
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Failed to merge local data.');
+    }
+  }, [user, pendingLocalMigration, transactions, futureExpenses, deliveries, customCategories]);
+
+  const dismissLocalMigration = useCallback(() => {
+    if (user) {
+      markUidMigrated(user.uid);
+    }
+    setPendingLocalMigration(null);
+  }, [user]);
+
+  const clearSyncError = useCallback(() => setSyncError(null), []);
+  const clearMigrationNotice = useCallback(() => setMigrationNotice(null), []);
+
+  // ---- Authentication Actions ----
+
+  const signInWithGoogle = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      await signInWithPopup(auth, googleProvider);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: formatAuthError(err) };
+    }
   }, []);
 
-  const persistFutureExpenses = useCallback((next: FutureExpenseRecord[]) => {
-    setFutureExpenses(next);
-    void financeStorage.saveFutureExpenses(next);
+  const signInWithEmail = useCallback(
+    async (email: string, password: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        await signInWithEmailAndPassword(auth, email, password);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: formatAuthError(err) };
+      }
+    },
+    []
+  );
+
+  const registerWithEmail = useCallback(
+    async (
+      email: string,
+      password: string,
+      displayName: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, email, password);
+        if (displayName.trim()) {
+          await updateProfile(cred.user, { displayName: displayName.trim().slice(0, 120) });
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: formatAuthError(err) };
+      }
+    },
+    []
+  );
+
+  const signOutAccount = useCallback(async () => {
+    await signOut(auth);
   }, []);
+
+  const runCloudTask = useCallback((promise: Promise<void>) => {
+    promise.catch((err) => {
+      setSyncError(err instanceof Error ? err.message : 'Failed to save changes to cloud.');
+    });
+  }, []);
+
+  // ---- Transactions CRUD ----
 
   const addTransaction = useCallback(
     (input: TransactionInput): TransactionRecord => {
@@ -271,99 +710,148 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         createdAt: now,
         updatedAt: now,
       };
-      persistTransactions([record, ...transactions]);
+      setTransactions((prev) => [record, ...prev]);
+      if (user) {
+        runCloudTask(saveTransactionToCloud(user.uid, record, true));
+      }
       return record;
     },
-    [transactions, persistTransactions]
+    [user, runCloudTask]
   );
 
   const updateTransaction = useCallback(
     (id: string, input: Partial<TransactionInput>) => {
       const now = new Date().toISOString();
       const target = transactions.find((t) => t.id === id);
-      const nextTransactions = transactions.map((tx) => {
-        if (tx.id !== id) return tx;
-        return {
-          ...tx,
-          ...input,
-          description:
-            input.description !== undefined ? input.description.trim() : tx.description,
-          category: input.category !== undefined ? input.category.trim() : tx.category,
-          notes: input.notes !== undefined ? input.notes.trim() : tx.notes,
-          updatedAt: now,
-        };
-      });
-      persistTransactions(nextTransactions);
+      if (!target) return;
 
-      if (target?.linkedFutureExpenseId) {
-        const nextFuture = futureExpenses.map((fe) =>
-          fe.id === target.linkedFutureExpenseId
-            ? {
-                ...fe,
-                actualAmountCentavos: input.amountCentavos ?? fe.actualAmountCentavos,
-                actualPaymentDate: input.date ?? fe.actualPaymentDate,
-                description:
-                  input.description !== undefined ? input.description.trim() : fe.description,
-                category: input.category !== undefined ? input.category.trim() : fe.category,
-                updatedAt: now,
-              }
-            : fe
-        );
-        persistFutureExpenses(nextFuture);
+      const updatedTx: TransactionRecord = {
+        ...target,
+        ...input,
+        description:
+          input.description !== undefined ? input.description.trim() : target.description,
+        category: input.category !== undefined ? input.category.trim() : target.category,
+        notes: input.notes !== undefined ? input.notes.trim() : target.notes,
+        updatedAt: now,
+      };
+
+      setTransactions((prev) => prev.map((tx) => (tx.id === id ? updatedTx : tx)));
+
+      const ops: BatchWriteOperation[] = [];
+      if (user) {
+        ops.push({
+          kind: 'update',
+          collectionName: 'transactions',
+          docId: id,
+          data: buildTransactionPayload(user.uid, updatedTx, false),
+        });
+      }
+
+      if (target.linkedFutureExpenseId) {
+        const linkedFe = futureExpenses.find((f) => f.id === target.linkedFutureExpenseId);
+        if (linkedFe) {
+          const updatedFe: FutureExpenseRecord = {
+            ...linkedFe,
+            actualAmountCentavos: input.amountCentavos ?? linkedFe.actualAmountCentavos,
+            actualPaymentDate: input.date ?? linkedFe.actualPaymentDate,
+            description:
+              input.description !== undefined
+                ? input.description.trim()
+                : linkedFe.description,
+            category: input.category !== undefined ? input.category.trim() : linkedFe.category,
+            updatedAt: now,
+          };
+          setFutureExpenses((prev) =>
+            prev.map((fe) => (fe.id === updatedFe.id ? updatedFe : fe))
+          );
+          if (user) {
+            ops.push({
+              kind: 'update',
+              collectionName: 'futureExpenses',
+              docId: updatedFe.id,
+              data: buildFutureExpensePayload(user.uid, updatedFe, false),
+            });
+          }
+        }
+      }
+
+      if (user && ops.length > 0) {
+        runCloudTask(commitCloudBatch(user.uid, ops));
       }
     },
-    [transactions, futureExpenses, persistTransactions, persistFutureExpenses]
+    [user, transactions, futureExpenses, runCloudTask]
   );
 
   const deleteTransaction = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
       const target = transactions.find((t) => t.id === id);
-      const nextTransactions = transactions.filter((t) => t.id !== id);
-      persistTransactions(nextTransactions);
+      setTransactions((prev) => prev.filter((t) => t.id !== id));
 
-      if (target?.linkedFutureExpenseId) {
-        // Revert paid future expense back to Pending cleanly
-        const nextFuture = futureExpenses.map((fe) =>
-          fe.id === target.linkedFutureExpenseId
-            ? {
-                ...fe,
-                status: 'Pending' as const,
-                actualAmountCentavos: undefined,
-                actualPaymentDate: undefined,
-                linkedExpenseId: undefined,
-                updatedAt: now,
-              }
-            : fe
-        );
-        persistFutureExpenses(nextFuture);
+      const ops: BatchWriteOperation[] = [];
+      if (user) {
+        ops.push({ kind: 'delete', collectionName: 'transactions', docId: id });
       }
 
-      if (target?.linkedDeliveryId) {
-        const nextDeliveries = deliveries.map((d) => {
-          if (d.id !== target.linkedDeliveryId) return d;
-          if (d.expenseLinkMode === 'future') {
-            return { ...d, linkedExpenseId: undefined, updatedAt: now };
-          }
-          return {
-            ...d,
-            linkToExpense: false,
-            expenseLinkMode: 'none' as const,
+      if (target?.linkedFutureExpenseId) {
+        const linkedFe = futureExpenses.find((f) => f.id === target.linkedFutureExpenseId);
+        if (linkedFe) {
+          const revertedFe: FutureExpenseRecord = {
+            ...linkedFe,
+            status: 'Pending',
+            actualAmountCentavos: undefined,
+            actualPaymentDate: undefined,
             linkedExpenseId: undefined,
             updatedAt: now,
           };
-        });
-        persistDeliveries(nextDeliveries);
+          setFutureExpenses((prev) =>
+            prev.map((fe) => (fe.id === revertedFe.id ? revertedFe : fe))
+          );
+          if (user) {
+            ops.push({
+              kind: 'update',
+              collectionName: 'futureExpenses',
+              docId: revertedFe.id,
+              data: buildFutureExpensePayload(user.uid, revertedFe, false),
+            });
+          }
+        }
+      }
+
+      if (target?.linkedDeliveryId) {
+        const linkedDel = deliveries.find((d) => d.id === target.linkedDeliveryId);
+        if (linkedDel) {
+          const updatedDel: DeliveryRecord =
+            linkedDel.expenseLinkMode === 'future'
+              ? { ...linkedDel, linkedExpenseId: undefined, updatedAt: now }
+              : {
+                  ...linkedDel,
+                  linkToExpense: false,
+                  expenseLinkMode: 'none',
+                  linkedExpenseId: undefined,
+                  updatedAt: now,
+                };
+          setDeliveries((prev) => prev.map((d) => (d.id === updatedDel.id ? updatedDel : d)));
+          if (user) {
+            ops.push({
+              kind: 'update',
+              collectionName: 'deliveries',
+              docId: updatedDel.id,
+              data: buildDeliveryPayload(user.uid, updatedDel, false),
+            });
+          }
+        }
+      }
+
+      if (user && ops.length > 0) {
+        if (ops.length === 1) {
+          runCloudTask(deleteTransactionFromCloud(user.uid, id));
+        } else {
+          runCloudTask(commitCloudBatch(user.uid, ops));
+        }
       }
     },
-    [
-      transactions,
-      deliveries,
-      futureExpenses,
-      persistTransactions,
-      persistDeliveries,
-      persistFutureExpenses,
-    ]
+    [user, transactions, deliveries, futureExpenses, runCloudTask]
   );
 
   // ---- Future Expenses CRUD & Payment Conversion ----
@@ -382,10 +870,22 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         createdAt: now,
         updatedAt: now,
       };
-      persistFutureExpenses([record, ...futureExpenses]);
+      setFutureExpenses((prev) => [record, ...prev]);
+      if (user) {
+        runCloudTask(
+          commitCloudBatch(user.uid, [
+            {
+              kind: 'set',
+              collectionName: 'futureExpenses',
+              docId: record.id,
+              data: buildFutureExpensePayload(user.uid, record, true),
+            },
+          ])
+        );
+      }
       return record;
     },
-    [futureExpenses, persistFutureExpenses]
+    [user, runCloudTask]
   );
 
   const updateFutureExpense = useCallback(
@@ -404,25 +904,47 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         updatedAt: now,
       };
 
-      const nextFuture = futureExpenses.map((fe) => (fe.id === id ? updatedFe : fe));
-      persistFutureExpenses(nextFuture);
+      setFutureExpenses((prev) => prev.map((fe) => (fe.id === id ? updatedFe : fe)));
 
-      // Keep linked actual expense synchronized if already paid
+      const ops: BatchWriteOperation[] = [];
+      if (user) {
+        ops.push({
+          kind: 'update',
+          collectionName: 'futureExpenses',
+          docId: id,
+          data: buildFutureExpensePayload(user.uid, updatedFe, false),
+        });
+      }
+
       if (updatedFe.status === 'Paid' && updatedFe.linkedExpenseId) {
-        const nextTransactions = transactions.map((tx) => {
-          if (tx.id !== updatedFe.linkedExpenseId) return tx;
-          return {
-            ...tx,
+        const linkedTx = transactions.find((tx) => tx.id === updatedFe.linkedExpenseId);
+        if (linkedTx) {
+          const updatedTx: TransactionRecord = {
+            ...linkedTx,
             description: updatedFe.description,
             category: updatedFe.category,
             notes: updatedFe.notes,
             updatedAt: now,
           };
-        });
-        persistTransactions(nextTransactions);
+          setTransactions((prev) =>
+            prev.map((tx) => (tx.id === updatedTx.id ? updatedTx : tx))
+          );
+          if (user) {
+            ops.push({
+              kind: 'update',
+              collectionName: 'transactions',
+              docId: updatedTx.id,
+              data: buildTransactionPayload(user.uid, updatedTx, false),
+            });
+          }
+        }
+      }
+
+      if (user && ops.length > 0) {
+        runCloudTask(commitCloudBatch(user.uid, ops));
       }
     },
-    [futureExpenses, transactions, persistFutureExpenses, persistTransactions]
+    [user, futureExpenses, transactions, runCloudTask]
   );
 
   const markFutureExpenseAsPaid = useCallback(
@@ -438,7 +960,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         options?.actualAmountCentavos ?? target.expectedAmountCentavos;
       const actualPaymentDate = options?.actualPaymentDate ?? todayIso;
 
-      // Prevent duplicate expense records by reusing existing linkedExpenseId if any
       const existingLinkedTx =
         (target.linkedExpenseId
           ? transactions.find((t) => t.id === target.linkedExpenseId)
@@ -454,44 +975,65 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         existingLinkedTx
       );
 
-      const nextTransactions = existingLinkedTx
-        ? transactions.map((t) => (t.id === existingLinkedTx.id ? actualTx : t))
-        : [actualTx, ...transactions];
+      const updatedFe: FutureExpenseRecord = {
+        ...target,
+        status: 'Paid',
+        actualAmountCentavos,
+        actualPaymentDate,
+        linkedExpenseId: expenseId,
+        updatedAt: now,
+      };
 
-      const nextFuture = futureExpenses.map((fe) =>
-        fe.id === id
-          ? {
-              ...fe,
-              status: 'Paid' as const,
-              actualAmountCentavos,
-              actualPaymentDate,
-              linkedExpenseId: expenseId,
-              updatedAt: now,
-            }
-          : fe
+      setFutureExpenses((prev) => prev.map((fe) => (fe.id === id ? updatedFe : fe)));
+      setTransactions((prev) =>
+        existingLinkedTx
+          ? prev.map((t) => (t.id === existingLinkedTx.id ? actualTx : t))
+          : [actualTx, ...prev]
       );
 
-      persistFutureExpenses(nextFuture);
-      persistTransactions(nextTransactions);
+      const ops: BatchWriteOperation[] = [];
+      if (user) {
+        ops.push({
+          kind: existingLinkedTx ? 'update' : 'set',
+          collectionName: 'transactions',
+          docId: expenseId,
+          data: buildTransactionPayload(user.uid, actualTx, !existingLinkedTx),
+        });
+        ops.push({
+          kind: 'update',
+          collectionName: 'futureExpenses',
+          docId: id,
+          data: buildFutureExpensePayload(user.uid, updatedFe, false),
+        });
+      }
 
       if (target.linkedDeliveryId) {
-        const nextDeliveries = deliveries.map((d) =>
-          d.id === target.linkedDeliveryId
-            ? { ...d, linkedExpenseId: expenseId, updatedAt: now }
-            : d
-        );
-        persistDeliveries(nextDeliveries);
+        const linkedDel = deliveries.find((d) => d.id === target.linkedDeliveryId);
+        if (linkedDel) {
+          const updatedDel: DeliveryRecord = {
+            ...linkedDel,
+            linkedExpenseId: expenseId,
+            updatedAt: now,
+          };
+          setDeliveries((prev) =>
+            prev.map((d) => (d.id === updatedDel.id ? updatedDel : d))
+          );
+          if (user) {
+            ops.push({
+              kind: 'update',
+              collectionName: 'deliveries',
+              docId: updatedDel.id,
+              data: buildDeliveryPayload(user.uid, updatedDel, false),
+            });
+          }
+        }
+      }
+
+      if (user && ops.length > 0) {
+        runCloudTask(commitCloudBatch(user.uid, ops));
       }
     },
-    [
-      futureExpenses,
-      transactions,
-      deliveries,
-      todayIso,
-      persistFutureExpenses,
-      persistTransactions,
-      persistDeliveries,
-    ]
+    [user, futureExpenses, transactions, deliveries, todayIso, runCloudTask]
   );
 
   const markFutureExpenseAsUnpaid = useCallback(
@@ -500,43 +1042,62 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       if (!target) return;
       const now = new Date().toISOString();
 
-      const nextTransactions = transactions.filter(
-        (t) => t.id !== target.linkedExpenseId && t.linkedFutureExpenseId !== id
-      );
+      const removedTxIds = transactions
+        .filter((t) => t.id === target.linkedExpenseId || t.linkedFutureExpenseId === id)
+        .map((t) => t.id);
 
-      const nextFuture = futureExpenses.map((fe) =>
-        fe.id === id
-          ? {
-              ...fe,
-              status: 'Pending' as const,
-              actualAmountCentavos: undefined,
-              actualPaymentDate: undefined,
-              linkedExpenseId: undefined,
-              updatedAt: now,
-            }
-          : fe
-      );
+      const updatedFe: FutureExpenseRecord = {
+        ...target,
+        status: 'Pending',
+        actualAmountCentavos: undefined,
+        actualPaymentDate: undefined,
+        linkedExpenseId: undefined,
+        updatedAt: now,
+      };
 
-      persistFutureExpenses(nextFuture);
-      persistTransactions(nextTransactions);
+      setTransactions((prev) => prev.filter((t) => !removedTxIds.includes(t.id)));
+      setFutureExpenses((prev) => prev.map((fe) => (fe.id === id ? updatedFe : fe)));
+
+      const ops: BatchWriteOperation[] = [];
+      if (user) {
+        for (const txId of removedTxIds) {
+          ops.push({ kind: 'delete', collectionName: 'transactions', docId: txId });
+        }
+        ops.push({
+          kind: 'update',
+          collectionName: 'futureExpenses',
+          docId: id,
+          data: buildFutureExpensePayload(user.uid, updatedFe, false),
+        });
+      }
 
       if (target.linkedDeliveryId) {
-        const nextDeliveries = deliveries.map((d) =>
-          d.id === target.linkedDeliveryId
-            ? { ...d, linkedExpenseId: undefined, updatedAt: now }
-            : d
-        );
-        persistDeliveries(nextDeliveries);
+        const linkedDel = deliveries.find((d) => d.id === target.linkedDeliveryId);
+        if (linkedDel) {
+          const updatedDel: DeliveryRecord = {
+            ...linkedDel,
+            linkedExpenseId: undefined,
+            updatedAt: now,
+          };
+          setDeliveries((prev) =>
+            prev.map((d) => (d.id === updatedDel.id ? updatedDel : d))
+          );
+          if (user) {
+            ops.push({
+              kind: 'update',
+              collectionName: 'deliveries',
+              docId: updatedDel.id,
+              data: buildDeliveryPayload(user.uid, updatedDel, false),
+            });
+          }
+        }
+      }
+
+      if (user && ops.length > 0) {
+        runCloudTask(commitCloudBatch(user.uid, ops));
       }
     },
-    [
-      futureExpenses,
-      transactions,
-      deliveries,
-      persistFutureExpenses,
-      persistTransactions,
-      persistDeliveries,
-    ]
+    [user, futureExpenses, transactions, deliveries, runCloudTask]
   );
 
   const cancelFutureExpense = useCallback(
@@ -545,93 +1106,149 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       if (!target) return;
       const now = new Date().toISOString();
 
-      // If it was previously paid, remove its linked expense so cancelled != paid
-      const nextTransactions = target.linkedExpenseId
-        ? transactions.filter(
-            (t) => t.id !== target.linkedExpenseId && t.linkedFutureExpenseId !== id
-          )
-        : transactions;
+      const removedTxIds = target.linkedExpenseId
+        ? transactions
+            .filter((t) => t.id === target.linkedExpenseId || t.linkedFutureExpenseId === id)
+            .map((t) => t.id)
+        : [];
 
-      const nextFuture = futureExpenses.map((fe) =>
-        fe.id === id
-          ? {
-              ...fe,
-              status: 'Cancelled' as const,
-              actualAmountCentavos: undefined,
-              actualPaymentDate: undefined,
-              linkedExpenseId: undefined,
-              updatedAt: now,
-            }
-          : fe
-      );
+      const updatedFe: FutureExpenseRecord = {
+        ...target,
+        status: 'Cancelled',
+        actualAmountCentavos: undefined,
+        actualPaymentDate: undefined,
+        linkedExpenseId: undefined,
+        updatedAt: now,
+      };
 
-      persistFutureExpenses(nextFuture);
-      if (nextTransactions !== transactions) {
-        persistTransactions(nextTransactions);
+      setFutureExpenses((prev) => prev.map((fe) => (fe.id === id ? updatedFe : fe)));
+      if (removedTxIds.length > 0) {
+        setTransactions((prev) => prev.filter((t) => !removedTxIds.includes(t.id)));
+      }
+
+      if (user) {
+        const ops: BatchWriteOperation[] = [
+          {
+            kind: 'update',
+            collectionName: 'futureExpenses',
+            docId: id,
+            data: buildFutureExpensePayload(user.uid, updatedFe, false),
+          },
+          ...removedTxIds.map((txId) => ({
+            kind: 'delete' as const,
+            collectionName: 'transactions' as const,
+            docId: txId,
+          })),
+        ];
+        runCloudTask(commitCloudBatch(user.uid, ops));
       }
     },
-    [futureExpenses, transactions, persistFutureExpenses, persistTransactions]
+    [user, futureExpenses, transactions, runCloudTask]
   );
 
   const reopenFutureExpense = useCallback(
     (id: string) => {
+      const target = futureExpenses.find((f) => f.id === id);
+      if (!target) return;
       const now = new Date().toISOString();
-      const nextFuture = futureExpenses.map((fe) =>
-        fe.id === id ? { ...fe, status: 'Pending' as const, updatedAt: now } : fe
-      );
-      persistFutureExpenses(nextFuture);
+      const updatedFe: FutureExpenseRecord = {
+        ...target,
+        status: 'Pending',
+        updatedAt: now,
+      };
+      setFutureExpenses((prev) => prev.map((fe) => (fe.id === id ? updatedFe : fe)));
+      if (user) {
+        runCloudTask(
+          commitCloudBatch(user.uid, [
+            {
+              kind: 'update',
+              collectionName: 'futureExpenses',
+              docId: id,
+              data: buildFutureExpensePayload(user.uid, updatedFe, false),
+            },
+          ])
+        );
+      }
     },
-    [futureExpenses, persistFutureExpenses]
+    [user, futureExpenses, runCloudTask]
   );
 
   const deleteFutureExpense = useCallback(
     (id: string, alsoDeleteLinkedExpense: boolean) => {
       const target = futureExpenses.find((f) => f.id === id);
       const now = new Date().toISOString();
-      const nextFuture = futureExpenses.filter((f) => f.id !== id);
-      persistFutureExpenses(nextFuture);
+      setFutureExpenses((prev) => prev.filter((f) => f.id !== id));
+
+      const ops: BatchWriteOperation[] = [];
+      if (user) {
+        ops.push({ kind: 'delete', collectionName: 'futureExpenses', docId: id });
+      }
 
       if (target?.linkedExpenseId) {
         if (alsoDeleteLinkedExpense) {
-          persistTransactions(
-            transactions.filter(
-              (t) => t.id !== target.linkedExpenseId && t.linkedFutureExpenseId !== id
-            )
-          );
+          const removedIds = transactions
+            .filter((t) => t.id === target.linkedExpenseId || t.linkedFutureExpenseId === id)
+            .map((t) => t.id);
+          setTransactions((prev) => prev.filter((t) => !removedIds.includes(t.id)));
+          if (user) {
+            for (const txId of removedIds) {
+              ops.push({ kind: 'delete', collectionName: 'transactions', docId: txId });
+            }
+          }
         } else {
-          persistTransactions(
-            transactions.map((t) =>
-              t.id === target.linkedExpenseId
-                ? { ...t, linkedFutureExpenseId: undefined, updatedAt: now }
-                : t
-            )
-          );
+          const linkedTx = transactions.find((t) => t.id === target.linkedExpenseId);
+          if (linkedTx) {
+            const unlinkedTx: TransactionRecord = {
+              ...linkedTx,
+              linkedFutureExpenseId: undefined,
+              updatedAt: now,
+            };
+            setTransactions((prev) =>
+              prev.map((t) => (t.id === unlinkedTx.id ? unlinkedTx : t))
+            );
+            if (user) {
+              ops.push({
+                kind: 'update',
+                collectionName: 'transactions',
+                docId: unlinkedTx.id,
+                data: buildTransactionPayload(user.uid, unlinkedTx, false),
+              });
+            }
+          }
         }
       }
 
       if (target?.linkedDeliveryId) {
-        const nextDeliveries = deliveries.map((d) => {
-          if (d.id !== target.linkedDeliveryId) return d;
-          return {
-            ...d,
-            expenseLinkMode: d.linkedExpenseId && !alsoDeleteLinkedExpense ? ('actual' as const) : ('none' as const),
-            linkToExpense: Boolean(d.linkedExpenseId && !alsoDeleteLinkedExpense),
+        const linkedDel = deliveries.find((d) => d.id === target.linkedDeliveryId);
+        if (linkedDel) {
+          const updatedDel: DeliveryRecord = {
+            ...linkedDel,
+            expenseLinkMode:
+              linkedDel.linkedExpenseId && !alsoDeleteLinkedExpense ? 'actual' : 'none',
+            linkToExpense: Boolean(linkedDel.linkedExpenseId && !alsoDeleteLinkedExpense),
             linkedFutureExpenseId: undefined,
-            linkedExpenseId: alsoDeleteLinkedExpense ? undefined : d.linkedExpenseId,
+            linkedExpenseId: alsoDeleteLinkedExpense ? undefined : linkedDel.linkedExpenseId,
             updatedAt: now,
           };
-        });
-        persistDeliveries(nextDeliveries);
+          setDeliveries((prev) =>
+            prev.map((d) => (d.id === updatedDel.id ? updatedDel : d))
+          );
+          if (user) {
+            ops.push({
+              kind: 'update',
+              collectionName: 'deliveries',
+              docId: updatedDel.id,
+              data: buildDeliveryPayload(user.uid, updatedDel, false),
+            });
+          }
+        }
+      }
+
+      if (user && ops.length > 0) {
+        runCloudTask(commitCloudBatch(user.uid, ops));
       }
     },
-    [
-      futureExpenses,
-      transactions,
-      deliveries,
-      persistFutureExpenses,
-      persistTransactions,
-      persistDeliveries,
-    ]
+    [user, futureExpenses, transactions, deliveries, runCloudTask]
   );
 
   // ---- Shopee Deliveries CRUD & Synchronization ----
@@ -664,27 +1281,49 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         updatedAt: now,
       };
 
-      const nextDeliveries = [delivery, ...deliveries];
-      persistDeliveries(nextDeliveries);
+      setDeliveries((prev) => [delivery, ...prev]);
+
+      const ops: BatchWriteOperation[] = [];
+      if (user) {
+        ops.push({
+          kind: 'set',
+          collectionName: 'deliveries',
+          docId: deliveryId,
+          data: buildDeliveryPayload(user.uid, delivery, true),
+        });
+      }
 
       if (mode === 'actual' && linkedExpenseId) {
         const linkedExpense = buildLinkedExpenseFromDelivery(delivery, linkedExpenseId);
-        persistTransactions([linkedExpense, ...transactions]);
+        setTransactions((prev) => [linkedExpense, ...prev]);
+        if (user) {
+          ops.push({
+            kind: 'set',
+            collectionName: 'transactions',
+            docId: linkedExpenseId,
+            data: buildTransactionPayload(user.uid, linkedExpense, true),
+          });
+        }
       } else if (mode === 'future' && linkedFutureExpenseId) {
         const linkedFuture = buildFutureExpenseFromDelivery(delivery, linkedFutureExpenseId);
-        persistFutureExpenses([linkedFuture, ...futureExpenses]);
+        setFutureExpenses((prev) => [linkedFuture, ...prev]);
+        if (user) {
+          ops.push({
+            kind: 'set',
+            collectionName: 'futureExpenses',
+            docId: linkedFutureExpenseId,
+            data: buildFutureExpensePayload(user.uid, linkedFuture, true),
+          });
+        }
+      }
+
+      if (user && ops.length > 0) {
+        runCloudTask(commitCloudBatch(user.uid, ops));
       }
 
       return delivery;
     },
-    [
-      deliveries,
-      transactions,
-      futureExpenses,
-      persistDeliveries,
-      persistTransactions,
-      persistFutureExpenses,
-    ]
+    [user, runCloudTask]
   );
 
   const updateDelivery = useCallback(
@@ -709,6 +1348,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       let nextLinkedFutureExpenseId = existing.linkedFutureExpenseId;
       let nextTransactions = [...transactions];
       let nextFutureExpenses = [...futureExpenses];
+      const ops: BatchWriteOperation[] = [];
 
       const mergedDelivery: DeliveryRecord = {
         ...existing,
@@ -729,12 +1369,18 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       };
 
       if (nextMode === 'actual') {
-        // Clean up any prior linked future expense if switching from future -> actual
         if (nextLinkedFutureExpenseId) {
           const oldFe = nextFutureExpenses.find((f) => f.id === nextLinkedFutureExpenseId);
           nextFutureExpenses = nextFutureExpenses.filter(
             (f) => f.id !== nextLinkedFutureExpenseId
           );
+          if (user) {
+            ops.push({
+              kind: 'delete',
+              collectionName: 'futureExpenses',
+              docId: nextLinkedFutureExpenseId,
+            });
+          }
           if (oldFe?.linkedExpenseId) {
             nextLinkedExpenseId = oldFe.linkedExpenseId;
           }
@@ -748,23 +1394,45 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
         if (existingLinkedTx) {
           nextLinkedExpenseId = existingLinkedTx.id;
-          const updatedTx = buildLinkedExpenseFromDelivery(
-            mergedDelivery,
-            existingLinkedTx.id,
-            existingLinkedTx
-          );
+          const updatedTx: TransactionRecord = {
+            ...buildLinkedExpenseFromDelivery(
+              mergedDelivery,
+              existingLinkedTx.id,
+              existingLinkedTx
+            ),
+            linkedFutureExpenseId: undefined,
+          };
           nextTransactions = nextTransactions.map((t) =>
-            t.id === existingLinkedTx.id ? { ...updatedTx, linkedFutureExpenseId: undefined } : t
+            t.id === existingLinkedTx.id ? updatedTx : t
           );
+          if (user) {
+            ops.push({
+              kind: 'update',
+              collectionName: 'transactions',
+              docId: updatedTx.id,
+              data: buildTransactionPayload(user.uid, updatedTx, false),
+            });
+          }
         } else {
           nextLinkedExpenseId = generateId('exp');
           const newTx = buildLinkedExpenseFromDelivery(mergedDelivery, nextLinkedExpenseId);
           nextTransactions = [newTx, ...nextTransactions];
+          if (user) {
+            ops.push({
+              kind: 'set',
+              collectionName: 'transactions',
+              docId: newTx.id,
+              data: buildTransactionPayload(user.uid, newTx, true),
+            });
+          }
         }
       } else if (nextMode === 'future') {
-        // Clean up standalone actual expense if switching from actual -> future
         if (currentMode === 'actual' && nextLinkedExpenseId) {
-          nextTransactions = nextTransactions.filter((t) => t.id !== nextLinkedExpenseId);
+          const removedTxId = nextLinkedExpenseId;
+          nextTransactions = nextTransactions.filter((t) => t.id !== removedTxId);
+          if (user) {
+            ops.push({ kind: 'delete', collectionName: 'transactions', docId: removedTxId });
+          }
           nextLinkedExpenseId = undefined;
         }
 
@@ -783,19 +1451,36 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           nextFutureExpenses = nextFutureExpenses.map((f) =>
             f.id === existingFe.id ? updatedFe : f
           );
-          // If that future expense was already marked Paid, keep its actual expense synced too
+          if (user) {
+            ops.push({
+              kind: 'update',
+              collectionName: 'futureExpenses',
+              docId: updatedFe.id,
+              data: buildFutureExpensePayload(user.uid, updatedFe, false),
+            });
+          }
           if (existingFe.status === 'Paid' && existingFe.linkedExpenseId) {
             nextLinkedExpenseId = existingFe.linkedExpenseId;
-            nextTransactions = nextTransactions.map((t) =>
-              t.id === existingFe.linkedExpenseId
-                ? {
-                    ...t,
-                    description: updatedFe.description,
-                    notes: updatedFe.notes,
-                    updatedAt: now,
-                  }
-                : t
-            );
+            const syncedTx = nextTransactions.find((t) => t.id === existingFe.linkedExpenseId);
+            if (syncedTx) {
+              const updatedSyncedTx: TransactionRecord = {
+                ...syncedTx,
+                description: updatedFe.description,
+                notes: updatedFe.notes,
+                updatedAt: now,
+              };
+              nextTransactions = nextTransactions.map((t) =>
+                t.id === updatedSyncedTx.id ? updatedSyncedTx : t
+              );
+              if (user) {
+                ops.push({
+                  kind: 'update',
+                  collectionName: 'transactions',
+                  docId: updatedSyncedTx.id,
+                  data: buildTransactionPayload(user.uid, updatedSyncedTx, false),
+                });
+              }
+            }
           }
         } else {
           nextLinkedFutureExpenseId = generateId('fexp');
@@ -804,21 +1489,38 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             nextLinkedFutureExpenseId
           );
           nextFutureExpenses = [newFe, ...nextFutureExpenses];
+          if (user) {
+            ops.push({
+              kind: 'set',
+              collectionName: 'futureExpenses',
+              docId: newFe.id,
+              data: buildFutureExpensePayload(user.uid, newFe, true),
+            });
+          }
         }
       } else {
-        // nextMode === 'none'
         if (nextLinkedExpenseId) {
-          nextTransactions = nextTransactions.filter((t) => t.id !== nextLinkedExpenseId);
+          const removedId = nextLinkedExpenseId;
+          nextTransactions = nextTransactions.filter((t) => t.id !== removedId);
+          if (user) {
+            ops.push({ kind: 'delete', collectionName: 'transactions', docId: removedId });
+          }
           nextLinkedExpenseId = undefined;
         }
         if (nextLinkedFutureExpenseId) {
           const oldFe = nextFutureExpenses.find((f) => f.id === nextLinkedFutureExpenseId);
           if (oldFe?.linkedExpenseId) {
-            nextTransactions = nextTransactions.filter((t) => t.id !== oldFe.linkedExpenseId);
+            const oldPaidTxId = oldFe.linkedExpenseId;
+            nextTransactions = nextTransactions.filter((t) => t.id !== oldPaidTxId);
+            if (user) {
+              ops.push({ kind: 'delete', collectionName: 'transactions', docId: oldPaidTxId });
+            }
           }
-          nextFutureExpenses = nextFutureExpenses.filter(
-            (f) => f.id !== nextLinkedFutureExpenseId
-          );
+          const removedFeId = nextLinkedFutureExpenseId;
+          nextFutureExpenses = nextFutureExpenses.filter((f) => f.id !== removedFeId);
+          if (user) {
+            ops.push({ kind: 'delete', collectionName: 'futureExpenses', docId: removedFeId });
+          }
           nextLinkedFutureExpenseId = undefined;
         }
       }
@@ -829,19 +1531,21 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         linkedFutureExpenseId: nextLinkedFutureExpenseId,
       };
 
-      const nextDeliveries = deliveries.map((d) => (d.id === id ? finalDelivery : d));
-      persistDeliveries(nextDeliveries);
-      persistTransactions(nextTransactions);
-      persistFutureExpenses(nextFutureExpenses);
+      setDeliveries((prev) => prev.map((d) => (d.id === id ? finalDelivery : d)));
+      setTransactions(nextTransactions);
+      setFutureExpenses(nextFutureExpenses);
+
+      if (user) {
+        ops.push({
+          kind: 'update',
+          collectionName: 'deliveries',
+          docId: id,
+          data: buildDeliveryPayload(user.uid, finalDelivery, false),
+        });
+        runCloudTask(commitCloudBatch(user.uid, ops));
+      }
     },
-    [
-      deliveries,
-      transactions,
-      futureExpenses,
-      persistDeliveries,
-      persistTransactions,
-      persistFutureExpenses,
-    ]
+    [user, deliveries, transactions, futureExpenses, runCloudTask]
   );
 
   const updateDeliveryStatus = useCallback(
@@ -852,7 +1556,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         status === 'Delivered'
           ? existing.actualDeliveryDate || todayIso
           : existing.actualDeliveryDate;
-      // Do NOT automatically mark a linked future expense as paid when parcel arrives.
       updateDelivery(id, { status, actualDeliveryDate });
     },
     [deliveries, todayIso, updateDelivery]
@@ -862,67 +1565,125 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     (id: string, alsoDeleteLinkedExpense: boolean) => {
       const target = deliveries.find((d) => d.id === id);
       const now = new Date().toISOString();
-      const nextDeliveries = deliveries.filter((d) => d.id !== id);
-      persistDeliveries(nextDeliveries);
+      setDeliveries((prev) => prev.filter((d) => d.id !== id));
+
+      const ops: BatchWriteOperation[] = [];
+      if (user) {
+        ops.push({ kind: 'delete', collectionName: 'deliveries', docId: id });
+      }
 
       if (target?.linkedFutureExpenseId) {
         if (alsoDeleteLinkedExpense) {
           const fe = futureExpenses.find((f) => f.id === target.linkedFutureExpenseId);
-          persistFutureExpenses(
-            futureExpenses.filter((f) => f.id !== target.linkedFutureExpenseId)
+          setFutureExpenses((prev) =>
+            prev.filter((f) => f.id !== target.linkedFutureExpenseId)
           );
+          if (user) {
+            ops.push({
+              kind: 'delete',
+              collectionName: 'futureExpenses',
+              docId: target.linkedFutureExpenseId,
+            });
+          }
           if (fe?.linkedExpenseId || target.linkedExpenseId) {
-            persistTransactions(
-              transactions.filter(
+            const removedTxIds = transactions
+              .filter(
                 (t) =>
-                  t.id !== fe?.linkedExpenseId &&
-                  t.id !== target.linkedExpenseId &&
-                  t.linkedDeliveryId !== id
+                  t.id === fe?.linkedExpenseId ||
+                  t.id === target.linkedExpenseId ||
+                  t.linkedDeliveryId === id
               )
-            );
+              .map((t) => t.id);
+            setTransactions((prev) => prev.filter((t) => !removedTxIds.includes(t.id)));
+            if (user) {
+              for (const txId of removedTxIds) {
+                ops.push({ kind: 'delete', collectionName: 'transactions', docId: txId });
+              }
+            }
           }
         } else {
-          persistFutureExpenses(
-            futureExpenses.map((f) =>
-              f.id === target.linkedFutureExpenseId
-                ? { ...f, linkedDeliveryId: undefined, updatedAt: now }
-                : f
-            )
-          );
-          if (target.linkedExpenseId) {
-            persistTransactions(
-              transactions.map((t) =>
-                t.id === target.linkedExpenseId
-                  ? { ...t, linkedDeliveryId: undefined, updatedAt: now }
-                  : t
-              )
+          const fe = futureExpenses.find((f) => f.id === target.linkedFutureExpenseId);
+          if (fe) {
+            const updatedFe: FutureExpenseRecord = {
+              ...fe,
+              linkedDeliveryId: undefined,
+              updatedAt: now,
+            };
+            setFutureExpenses((prev) =>
+              prev.map((f) => (f.id === updatedFe.id ? updatedFe : f))
             );
+            if (user) {
+              ops.push({
+                kind: 'update',
+                collectionName: 'futureExpenses',
+                docId: updatedFe.id,
+                data: buildFutureExpensePayload(user.uid, updatedFe, false),
+              });
+            }
+          }
+          if (target.linkedExpenseId) {
+            const tx = transactions.find((t) => t.id === target.linkedExpenseId);
+            if (tx) {
+              const updatedTx: TransactionRecord = {
+                ...tx,
+                linkedDeliveryId: undefined,
+                updatedAt: now,
+              };
+              setTransactions((prev) =>
+                prev.map((t) => (t.id === updatedTx.id ? updatedTx : t))
+              );
+              if (user) {
+                ops.push({
+                  kind: 'update',
+                  collectionName: 'transactions',
+                  docId: updatedTx.id,
+                  data: buildTransactionPayload(user.uid, updatedTx, false),
+                });
+              }
+            }
           }
         }
-        return;
+      } else if (target?.linkedExpenseId) {
+        if (alsoDeleteLinkedExpense) {
+          setTransactions((prev) => prev.filter((t) => t.id !== target.linkedExpenseId));
+          if (user) {
+            ops.push({
+              kind: 'delete',
+              collectionName: 'transactions',
+              docId: target.linkedExpenseId,
+            });
+          }
+        } else {
+          const tx = transactions.find((t) => t.id === target.linkedExpenseId);
+          if (tx) {
+            const updatedTx: TransactionRecord = {
+              ...tx,
+              linkedDeliveryId: undefined,
+              updatedAt: now,
+            };
+            setTransactions((prev) =>
+              prev.map((t) => (t.id === updatedTx.id ? updatedTx : t))
+            );
+            if (user) {
+              ops.push({
+                kind: 'update',
+                collectionName: 'transactions',
+                docId: updatedTx.id,
+                data: buildTransactionPayload(user.uid, updatedTx, false),
+              });
+            }
+          }
+        }
       }
 
-      if (target?.linkedExpenseId) {
-        if (alsoDeleteLinkedExpense) {
-          persistTransactions(transactions.filter((t) => t.id !== target.linkedExpenseId));
-        } else {
-          persistTransactions(
-            transactions.map((t) =>
-              t.id === target.linkedExpenseId ? { ...t, linkedDeliveryId: undefined } : t
-            )
-          );
-        }
+      if (user && ops.length > 0) {
+        runCloudTask(commitCloudBatch(user.uid, ops));
       }
     },
-    [
-      deliveries,
-      transactions,
-      futureExpenses,
-      persistDeliveries,
-      persistTransactions,
-      persistFutureExpenses,
-    ]
+    [user, deliveries, transactions, futureExpenses, runCloudTask]
   );
+
+  // ---- Categories & Preferences ----
 
   const addCustomCategory = useCallback(
     (name: string, type: TransactionType): { ok: boolean; error?: string } => {
@@ -939,32 +1700,37 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         type,
         isDefault: false,
       };
-      const next = [...categories, newCat];
-      setCategories(next);
-      void financeStorage.saveCategories(next);
+      setCustomCategories((prev) => [...prev, newCat]);
+      if (user) {
+        runCloudTask(saveCategoryToCloud(user.uid, newCat));
+      }
       return { ok: true };
     },
-    [categories]
+    [user, categories, runCloudTask]
   );
 
   const deleteCustomCategory = useCallback(
     (id: string) => {
       const target = categories.find((c) => c.id === id);
       if (!target || target.isDefault) return;
-      const next = categories.filter((c) => c.id !== id);
-      setCategories(next);
-      void financeStorage.saveCategories(next);
+      setCustomCategories((prev) => prev.filter((c) => c.id !== id));
+      if (user) {
+        runCloudTask(deleteCategoryFromCloud(user.uid, id));
+      }
     },
-    [categories]
+    [user, categories, runCloudTask]
   );
 
   const setTheme = useCallback(
     (theme: ThemeMode) => {
       const next: AppPreferences = { ...preferences, theme };
       setPreferences(next);
-      void financeStorage.savePreferences(next);
+      applyThemeToDom(theme);
+      if (user) {
+        runCloudTask(savePreferencesToCloud(user.uid, next));
+      }
     },
-    [preferences]
+    [user, preferences, runCloudTask]
   );
 
   const toggleTheme = useCallback(() => {
@@ -975,30 +1741,77 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     (centavos: number | null) => {
       const next: AppPreferences = { ...preferences, monthlyBudgetCentavos: centavos };
       setPreferences(next);
-      void financeStorage.savePreferences(next);
+      if (user) {
+        runCloudTask(savePreferencesToCloud(user.uid, next));
+      }
     },
-    [preferences]
+    [user, preferences, runCloudTask]
   );
 
   const importBackup = useCallback(
     (payload: AppBackupPayload, mode: 'merge' | 'replace') => {
       if (mode === 'replace') {
-        const nextCategories =
-          payload.categories.length > 0 ? payload.categories : buildDefaultCategories();
+        const nextCustomCats = (payload.categories ?? []).filter((c) => !c.isDefault);
         const nextPrefs = payload.preferences;
         const nextFuture = payload.futureExpenses ?? [];
+
+        if (user) {
+          const ops: BatchWriteOperation[] = [
+            ...transactions.map((t) => ({
+              kind: 'delete' as const,
+              collectionName: 'transactions' as const,
+              docId: t.id,
+            })),
+            ...deliveries.map((d) => ({
+              kind: 'delete' as const,
+              collectionName: 'deliveries' as const,
+              docId: d.id,
+            })),
+            ...futureExpenses.map((f) => ({
+              kind: 'delete' as const,
+              collectionName: 'futureExpenses' as const,
+              docId: f.id,
+            })),
+            ...customCategories.map((c) => ({
+              kind: 'delete' as const,
+              collectionName: 'categories' as const,
+              docId: c.id,
+            })),
+            ...payload.transactions.map((t) => ({
+              kind: 'set' as const,
+              collectionName: 'transactions' as const,
+              docId: sanitizeFirestoreId(t.id, 'tx'),
+              data: buildTransactionPayload(user.uid, t, true),
+            })),
+            ...payload.deliveries.map((d) => ({
+              kind: 'set' as const,
+              collectionName: 'deliveries' as const,
+              docId: sanitizeFirestoreId(d.id, 'del'),
+              data: buildDeliveryPayload(user.uid, d, true),
+            })),
+            ...nextFuture.map((f) => ({
+              kind: 'set' as const,
+              collectionName: 'futureExpenses' as const,
+              docId: sanitizeFirestoreId(f.id, 'fexp'),
+              data: buildFutureExpensePayload(user.uid, f, true),
+            })),
+            ...nextCustomCats.map((c) => ({
+              kind: 'set' as const,
+              collectionName: 'categories' as const,
+              docId: sanitizeFirestoreId(c.id, 'cat'),
+              data: buildCategoryPayload(user.uid, c, true),
+            })),
+          ];
+          runCloudTask(
+            commitCloudBatch(user.uid, ops).then(() => savePreferencesToCloud(user.uid, nextPrefs))
+          );
+        }
+
         setTransactions(payload.transactions);
         setDeliveries(payload.deliveries);
         setFutureExpenses(nextFuture);
-        setCategories(nextCategories);
+        setCustomCategories(nextCustomCats);
         setPreferences(nextPrefs);
-        void financeStorage.saveAll({
-          transactions: payload.transactions,
-          deliveries: payload.deliveries,
-          futureExpenses: nextFuture,
-          categories: nextCategories,
-          preferences: nextPrefs,
-        });
         return {
           addedTransactions: payload.transactions.length,
           addedDeliveries: payload.deliveries.length,
@@ -1010,45 +1823,113 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         { transactions, deliveries, futureExpenses, categories },
         payload
       );
+      const existingTxIds = new Set(transactions.map((t) => t.id));
+      const existingDelIds = new Set(deliveries.map((d) => d.id));
+      const existingFeIds = new Set(futureExpenses.map((f) => f.id));
+      const existingCatIds = new Set(customCategories.map((c) => c.id));
+      const nextCustomCats = merged.categories.filter((c) => !c.isDefault);
+
+      if (user) {
+        const ops: BatchWriteOperation[] = [
+          ...merged.transactions
+            .filter((t) => !existingTxIds.has(t.id))
+            .map((t) => ({
+              kind: 'set' as const,
+              collectionName: 'transactions' as const,
+              docId: sanitizeFirestoreId(t.id, 'tx'),
+              data: buildTransactionPayload(user.uid, t, true),
+            })),
+          ...merged.deliveries
+            .filter((d) => !existingDelIds.has(d.id))
+            .map((d) => ({
+              kind: 'set' as const,
+              collectionName: 'deliveries' as const,
+              docId: sanitizeFirestoreId(d.id, 'del'),
+              data: buildDeliveryPayload(user.uid, d, true),
+            })),
+          ...merged.futureExpenses
+            .filter((f) => !existingFeIds.has(f.id))
+            .map((f) => ({
+              kind: 'set' as const,
+              collectionName: 'futureExpenses' as const,
+              docId: sanitizeFirestoreId(f.id, 'fexp'),
+              data: buildFutureExpensePayload(user.uid, f, true),
+            })),
+          ...nextCustomCats
+            .filter((c) => !existingCatIds.has(c.id))
+            .map((c) => ({
+              kind: 'set' as const,
+              collectionName: 'categories' as const,
+              docId: sanitizeFirestoreId(c.id, 'cat'),
+              data: buildCategoryPayload(user.uid, c, true),
+            })),
+        ];
+        if (ops.length > 0) {
+          runCloudTask(commitCloudBatch(user.uid, ops));
+        }
+      }
+
       setTransactions(merged.transactions);
       setDeliveries(merged.deliveries);
       setFutureExpenses(merged.futureExpenses);
-      setCategories(merged.categories);
-      void financeStorage.saveAll({
-        transactions: merged.transactions,
-        deliveries: merged.deliveries,
-        futureExpenses: merged.futureExpenses,
-        categories: merged.categories,
-        preferences,
-      });
+      setCustomCategories(nextCustomCats);
       return {
         addedTransactions: merged.addedTransactions,
         addedDeliveries: merged.addedDeliveries,
         addedFutureExpenses: merged.addedFutureExpenses,
       };
     },
-    [transactions, deliveries, futureExpenses, categories, preferences]
+    [user, transactions, deliveries, futureExpenses, categories, customCategories, runCloudTask]
   );
 
   const clearAllData = useCallback(() => {
-    const defaultCats = buildDefaultCategories();
     const nextPrefs: AppPreferences = {
       theme: preferences.theme,
       monthlyBudgetCentavos: null,
     };
+
+    if (user) {
+      const ops: BatchWriteOperation[] = [
+        ...transactions.map((t) => ({
+          kind: 'delete' as const,
+          collectionName: 'transactions' as const,
+          docId: t.id,
+        })),
+        ...deliveries.map((d) => ({
+          kind: 'delete' as const,
+          collectionName: 'deliveries' as const,
+          docId: d.id,
+        })),
+        ...futureExpenses.map((f) => ({
+          kind: 'delete' as const,
+          collectionName: 'futureExpenses' as const,
+          docId: f.id,
+        })),
+        ...customCategories.map((c) => ({
+          kind: 'delete' as const,
+          collectionName: 'categories' as const,
+          docId: c.id,
+        })),
+      ];
+      runCloudTask(
+        commitCloudBatch(user.uid, ops).then(() => savePreferencesToCloud(user.uid, nextPrefs))
+      );
+    }
+
     setTransactions([]);
     setDeliveries([]);
     setFutureExpenses([]);
-    setCategories(defaultCats);
+    setCustomCategories([]);
     setPreferences(nextPrefs);
-    void financeStorage.saveAll({
-      transactions: [],
-      deliveries: [],
-      futureExpenses: [],
-      categories: defaultCats,
-      preferences: nextPrefs,
-    });
-  }, [preferences.theme]);
+  }, [
+    user,
+    preferences.theme,
+    transactions,
+    deliveries,
+    futureExpenses,
+    customCategories,
+    runCloudTask,
+  ]);
 
   const expenseCategories = useMemo(
     () => categories.filter((c) => c.type === 'expense'),
@@ -1061,7 +1942,23 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo<FinanceContextValue>(
     () => ({
+      authReady,
+      user,
       isLoading,
+      isSyncing,
+      isOnline,
+      syncError,
+      clearSyncError,
+      migrationNotice,
+      clearMigrationNotice,
+      pendingLocalMigration,
+      confirmMergeLocalMigration,
+      dismissLocalMigration,
+      localBackupCount,
+      signInWithGoogle,
+      signInWithEmail,
+      registerWithEmail,
+      signOutAccount,
       todayIso,
       transactions,
       deliveries,
@@ -1099,7 +1996,23 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       clearAllData,
     }),
     [
+      authReady,
+      user,
       isLoading,
+      isSyncing,
+      isOnline,
+      syncError,
+      clearSyncError,
+      migrationNotice,
+      clearMigrationNotice,
+      pendingLocalMigration,
+      confirmMergeLocalMigration,
+      dismissLocalMigration,
+      localBackupCount,
+      signInWithGoogle,
+      signInWithEmail,
+      registerWithEmail,
+      signOutAccount,
       todayIso,
       transactions,
       deliveries,
@@ -1137,6 +2050,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       clearAllData,
     ]
   );
+
+  // Unused serverTimestamp import guard if needed anywhere
+  void serverTimestamp;
 
   return <FinanceContext.Provider value={value}>{children}</FinanceContext.Provider>;
 }

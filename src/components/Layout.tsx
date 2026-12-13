@@ -5,12 +5,16 @@ import {
   BarChart3,
   Calculator,
   CalendarClock,
+  Cloud,
+  CloudOff,
   LayoutDashboard,
   ListOrdered,
+  LogOut,
   Menu,
   Moon,
   Package,
   Plus,
+  RefreshCw,
   Settings,
   Sun,
   X,
@@ -18,6 +22,7 @@ import {
 import { useFinance } from '../context/FinanceContext';
 import type { NavSection } from '../types/finance';
 import { formatDisplayDate } from '../utils/manilaDate';
+import { KwartaKoLogo } from './KwartaKoLogo';
 
 interface LayoutProps {
   activeSection: NavSection;
@@ -52,30 +57,6 @@ const SECTION_TITLES: Record<NavSection, string> = {
   settings: 'Settings',
 };
 
-function KwartaKoLogo() {
-  return (
-    <div className="flex items-center gap-2.5">
-      <svg
-        width="34"
-        height="34"
-        viewBox="0 0 36 36"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        aria-hidden="true"
-        className="shrink-0 shadow-xs"
-      >
-        <rect width="36" height="36" rx="8" fill="#00A651" />
-        <path d="M10 8H13V16.5L19.5 8H23.5L16 17.5L24 28H20L13 18.5V28H10V8Z" fill="white" />
-        <rect x="11.5" y="13" width="5.5" height="1.75" fill="#00A651" rx="0.5" />
-        <rect x="11.5" y="16.5" width="5.5" height="1.75" fill="#00A651" rx="0.5" />
-      </svg>
-      <span className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white">
-        Kwarta<span className="text-[#00A651]">Ko</span>
-      </span>
-    </div>
-  );
-}
-
 export function Layout({
   activeSection,
   onNavigate,
@@ -83,8 +64,11 @@ export function Layout({
   children,
 }: LayoutProps) {
   const {
+    user,
+    isOnline,
+    isSyncing,
+    signOutAccount,
     preferences,
-    toggleTheme,
     setTheme,
     todayIso,
     deliveries,
@@ -108,6 +92,10 @@ export function Layout({
     onNavigate(id);
     setMobileMenuOpen(false);
   };
+
+  const userDisplay =
+    user?.displayName?.trim() ||
+    (user?.email ? user.email.split('@')[0] : 'Account');
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex">
@@ -166,17 +154,60 @@ export function Layout({
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-1">
-          <div className="flex items-center justify-between">
-            <span>Today (Manila)</span>
-            <span className="font-mono-num text-slate-700 dark:text-slate-300">
-              {formatDisplayDate(todayIso)}
-            </span>
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-3">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span>Today (Manila)</span>
+              <span className="font-mono-num text-slate-700 dark:text-slate-300">
+                {formatDisplayDate(todayIso)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>Cloud Sync</span>
+              <span className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300">
+                {!isOnline ? (
+                  <>
+                    <CloudOff className="w-3.5 h-3.5 text-amber-500" />
+                    <span>Offline</span>
+                  </>
+                ) : isSyncing ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 text-[#00A651] animate-spin" />
+                    <span>Syncing</span>
+                  </>
+                ) : (
+                  <>
+                    <Cloud className="w-3.5 h-3.5 text-[#00A651]" />
+                    <span>Synced</span>
+                  </>
+                )}
+              </span>
+            </div>
           </div>
-          <div className="flex items-center justify-between">
-            <span>Currency</span>
-            <span className="font-mono-num text-slate-700 dark:text-slate-300">PHP (₱)</span>
-          </div>
+
+          {user && (
+            <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                  {userDisplay}
+                </p>
+                {user.email && (
+                  <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                    {user.email}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => void signOutAccount()}
+                title="Sign out"
+                aria-label="Sign out"
+                className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 dark:text-slate-400 dark:hover:text-red-400 dark:hover:bg-red-950/40 shrink-0"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 
@@ -241,8 +272,36 @@ export function Layout({
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-              Manila Date: <span className="font-mono-num">{formatDisplayDate(todayIso)}</span>
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span>Manila Date</span>
+                <span className="font-mono-num">{formatDisplayDate(todayIso)}</span>
+              </div>
+              {user && (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                      {userDisplay}
+                    </p>
+                    {user.email && (
+                      <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                        {user.email}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      void signOutAccount();
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              )}
             </div>
           </aside>
         </div>

@@ -1,0 +1,351 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Reusable Primitives ----
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidIsoDate(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidCentavos(val) {
+      return val is int && val > 0 && val <= 100000000000;
+    }
+
+    function userExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() <= 320
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPreferences(data, userId) {
+      return data.keys().hasAll(['ownerId', 'theme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'theme', 'monthlyBudgetCentavos', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.theme in ['light', 'dark', 'black']
+        && (!('monthlyBudgetCentavos' in data) || data.monthlyBudgetCentavos == null || isValidCentavos(data.monthlyBudgetCentavos))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, userId, transactionId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'type', 'description', 'amountCentavos',
+          'date', 'category', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'type', 'description', 'amountCentavos',
+          'date', 'category', 'notes', 'linkedDeliveryId', 'linkedFutureExpenseId',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == transactionId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.type in ['income', 'expense']
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 240
+        && isValidCentavos(data.amountCentavos)
+        && isValidIsoDate(data.date)
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && data.notes is string && data.notes.size() <= 1000
+        && (!('linkedDeliveryId' in data) || isValidId(data.linkedDeliveryId))
+        && (!('linkedFutureExpenseId' in data) || isValidId(data.linkedFutureExpenseId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFutureExpense(data, userId, futureExpenseId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'description', 'expectedAmountCentavos',
+          'expectedPaymentDate', 'category', 'notes', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'description', 'expectedAmountCentavos',
+          'expectedPaymentDate', 'category', 'notes', 'status',
+          'actualAmountCentavos', 'actualPaymentDate', 'linkedExpenseId', 'linkedDeliveryId',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == futureExpenseId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 240
+        && isValidCentavos(data.expectedAmountCentavos)
+        && isValidIsoDate(data.expectedPaymentDate)
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && data.notes is string && data.notes.size() <= 1000
+        && data.status in ['Pending', 'Paid', 'Cancelled']
+        && (!('actualAmountCentavos' in data) || isValidCentavos(data.actualAmountCentavos))
+        && (!('actualPaymentDate' in data) || isValidIsoDate(data.actualPaymentDate))
+        && (!('linkedExpenseId' in data) || isValidId(data.linkedExpenseId))
+        && (!('linkedDeliveryId' in data) || isValidId(data.linkedDeliveryId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDelivery(data, userId, deliveryId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'itemName', 'amountCentavos', 'orderDate',
+          'expectedDeliveryDate', 'status', 'notes', 'linkToExpense',
+          'expenseLinkMode', 'provider', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'itemName', 'amountCentavos', 'orderDate',
+          'expectedDeliveryDate', 'actualDeliveryDate', 'status', 'trackingNumber',
+          'notes', 'linkToExpense', 'expenseLinkMode', 'linkedExpenseId',
+          'linkedFutureExpenseId', 'provider', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == deliveryId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 240
+        && isValidCentavos(data.amountCentavos)
+        && isValidIsoDate(data.orderDate)
+        && isValidIsoDate(data.expectedDeliveryDate)
+        && (!('actualDeliveryDate' in data) || isValidIsoDate(data.actualDeliveryDate))
+        && data.status in ['Ordered', 'To Ship', 'Shipped', 'In Transit', 'Out for Delivery', 'Delivered', 'Cancelled']
+        && (!('trackingNumber' in data) || (data.trackingNumber is string && data.trackingNumber.size() <= 120))
+        && data.notes is string && data.notes.size() <= 1000
+        && data.linkToExpense is bool
+        && data.expenseLinkMode in ['none', 'actual', 'future']
+        && (!('linkedExpenseId' in data) || isValidId(data.linkedExpenseId))
+        && (!('linkedFutureExpenseId' in data) || isValidId(data.linkedFutureExpenseId))
+        && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data, userId, categoryId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'type', 'isDefault', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'type', 'isDefault', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == categoryId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.type in ['income', 'expense']
+        && data.isDefault is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Users Root Collection (PII Isolated to Owner Only) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // ---- User Preferences Subcollection ----
+      match /preferences/{prefId} {
+        allow get: if isValidId(userId) && isValidId(prefId) && isOwner(userId) && userExists(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(prefId)
+          && prefId == 'app'
+          && isOwner(userId)
+          && isValidUserPreferences(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userExists(userId);
+        allow update: if isValidId(userId)
+          && isValidId(prefId)
+          && prefId == 'app'
+          && isOwner(userId)
+          && isValidUserPreferences(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && userExists(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['monthlyBudgetCentavos', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'monthlyBudgetCentavos', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(prefId) && isOwner(userId) && userExists(userId);
+      }
+
+      // ---- Transactions Subcollection ----
+      match /transactions/{transactionId} {
+        allow get: if isValidId(userId) && isValidId(transactionId) && isOwner(userId) && userExists(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(transactionId)
+          && isOwner(userId)
+          && isValidTransaction(incoming(), userId, transactionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userExists(userId);
+        allow update: if isValidId(userId)
+          && isValidId(transactionId)
+          && isOwner(userId)
+          && isValidTransaction(incoming(), userId, transactionId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && userExists(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'type', 'description', 'amountCentavos', 'date', 'category', 'notes', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'type', 'description', 'amountCentavos', 'date', 'category', 'notes',
+              'linkedDeliveryId', 'linkedFutureExpenseId', 'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(userId) && isValidId(transactionId) && isOwner(userId) && userExists(userId);
+      }
+
+      // ---- Future Expenses Subcollection ----
+      match /futureExpenses/{futureExpenseId} {
+        allow get: if isValidId(userId) && isValidId(futureExpenseId) && isOwner(userId) && userExists(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(futureExpenseId)
+          && isOwner(userId)
+          && isValidFutureExpense(incoming(), userId, futureExpenseId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userExists(userId);
+        allow update: if isValidId(userId)
+          && isValidId(futureExpenseId)
+          && isOwner(userId)
+          && isValidFutureExpense(incoming(), userId, futureExpenseId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && userExists(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'description', 'expectedAmountCentavos', 'expectedPaymentDate',
+              'category', 'notes', 'linkedDeliveryId', 'updatedAt'
+            ]) ||
+            (
+              incoming().status == 'Paid' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'actualAmountCentavos', 'actualPaymentDate',
+                'linkedExpenseId', 'description', 'category', 'updatedAt'
+              ])
+            ) ||
+            (
+              incoming().status in ['Pending', 'Cancelled'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'actualAmountCentavos', 'actualPaymentDate',
+                'linkedExpenseId', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(futureExpenseId) && isOwner(userId) && userExists(userId);
+      }
+
+      // ---- Deliveries Subcollection ----
+      match /deliveries/{deliveryId} {
+        allow get: if isValidId(userId) && isValidId(deliveryId) && isOwner(userId) && userExists(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(deliveryId)
+          && isOwner(userId)
+          && isValidDelivery(incoming(), userId, deliveryId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userExists(userId);
+        allow update: if isValidId(userId)
+          && isValidId(deliveryId)
+          && isOwner(userId)
+          && isValidDelivery(incoming(), userId, deliveryId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && userExists(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'itemName', 'amountCentavos', 'orderDate', 'expectedDeliveryDate',
+              'actualDeliveryDate', 'status', 'trackingNumber', 'notes',
+              'linkToExpense', 'expenseLinkMode', 'linkedExpenseId',
+              'linkedFutureExpenseId', 'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(userId) && isValidId(deliveryId) && isOwner(userId) && userExists(userId);
+      }
+
+      // ---- Categories Subcollection ----
+      match /categories/{categoryId} {
+        allow get: if isValidId(userId) && isValidId(categoryId) && isOwner(userId) && userExists(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(categoryId)
+          && isOwner(userId)
+          && isValidCategory(incoming(), userId, categoryId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userExists(userId);
+        allow update: if isValidId(userId)
+          && isValidId(categoryId)
+          && isOwner(userId)
+          && isValidCategory(incoming(), userId, categoryId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && userExists(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(categoryId) && isOwner(userId) && userExists(userId);
+      }
+    }
+  }
+}

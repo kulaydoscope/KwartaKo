@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Download, Moon, Plus, Sun, Trash2, Upload } from 'lucide-react';
+import { Cloud, CloudOff, Download, LogOut, Moon, Plus, Sun, Trash2, Upload } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import type { AppBackupPayload, TransactionType } from '../types/finance';
 import {
@@ -25,6 +25,10 @@ function triggerDownload(filename: string, content: string, mimeType: string) {
 
 export function SettingsView() {
   const {
+    user,
+    isOnline,
+    isSyncing,
+    signOutAccount,
     transactions,
     deliveries,
     futureExpenses,
@@ -111,13 +115,56 @@ export function SettingsView() {
 
   return (
     <div className="space-y-6 max-w-4xl">
+      {/* Account & Cloud Sync */}
+      {user && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                Account &amp; Cloud Sync
+              </h2>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-emerald-50 dark:bg-emerald-950/50 text-[#00A651]">
+                {!isOnline ? (
+                  <>
+                    <CloudOff className="w-3.5 h-3.5 text-amber-500" />
+                    <span className="text-amber-600 dark:text-amber-400">Offline cache active</span>
+                  </>
+                ) : isSyncing ? (
+                  <span>Syncing changes...</span>
+                ) : (
+                  <>
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>Real-time sync active</span>
+                  </>
+                )}
+              </span>
+            </div>
+            <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+              {user.displayName || 'KwartaKo User'}
+              {user.email ? ` · ${user.email}` : ''}
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Your financial records are securely tied to your account and synchronized across any device you sign in to.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void signOutAccount()}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+          >
+            <LogOut className="w-4 h-4" />
+            <span>Sign Out</span>
+          </button>
+        </section>
+      )}
+
       {/* Theme Preferences */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
         <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
           Appearance
         </h2>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          Your theme preference is saved automatically across browser sessions.
+          Your theme preference is saved automatically to your cloud account and browser.
         </p>
 
         <div className="mt-4 flex flex-wrap gap-3">
@@ -317,11 +364,10 @@ export function SettingsView() {
       <section className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/60 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="font-display text-base font-semibold text-red-700 dark:text-red-400">
-            Reset Local Data
+            Reset Account Data
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Permanently erase all transactions, deliveries, custom categories, and budgets from
-            this browser.
+            Permanently erase all transactions, future expenses, deliveries, custom categories, and budgets from your cloud account.
           </p>
         </div>
         <button
@@ -381,8 +427,8 @@ export function SettingsView() {
 
       <ConfirmModal
         isOpen={confirmClearOpen}
-        title="Clear All Application Data"
-        message="This will permanently delete all recorded income, expenses, Shopee deliveries, and custom categories from IndexedDB. Export a JSON backup first if you want to keep a copy."
+        title="Clear All Cloud Account Data"
+        message="This will permanently delete all recorded income, expenses, future expenses, Shopee deliveries, and custom categories from your synced cloud account. Export a JSON backup first if you want to keep a copy."
         onClose={() => setConfirmClearOpen(false)}
         actions={[
           {
@@ -396,7 +442,7 @@ export function SettingsView() {
             onClick: () => {
               clearAllData();
               setConfirmClearOpen(false);
-              setImportFeedback('All local records have been cleared.');
+              setImportFeedback('All synced account records have been cleared.');
             },
           },
         ]}
