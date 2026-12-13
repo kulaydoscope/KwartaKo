@@ -140,8 +140,7 @@ export function SettingsView() {
               </span>
             </div>
             <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-              {user.displayName || 'KwartaKo User'}
-              {user.email ? ` · ${user.email}` : ''}
+              @{user.username}
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Your financial records are securely tied to your account and synchronized across any device you sign in to.

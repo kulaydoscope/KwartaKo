@@ -1,4 +1,3 @@
-import type { User } from 'firebase/auth';
 import {
   Timestamp,
   collection,
@@ -57,34 +56,29 @@ function timestampToIso(val: unknown): string {
   return new Date().toISOString();
 }
 
-export async function ensureUserProfile(user: User): Promise<void> {
-  const uid = sanitizeFirestoreId(user.uid, 'user');
+export async function ensureUserProfile(userId: string, username: string): Promise<void> {
+  const uid = sanitizeFirestoreId(userId, 'user');
   const userPath = `users/${uid}`;
   const userRef = doc(db, 'users', uid);
 
   try {
     const snap = await getDoc(userRef);
-    const email = clampString(user.email ?? '', 320, '');
-    const displayName = clampString(
-      user.displayName ?? (email ? email.split('@')[0] : 'KwartaKo User'),
-      120,
-      'KwartaKo User'
-    );
+    const cleanUsername = clampString(username, 32, 'user');
 
     if (!snap.exists()) {
       await setDoc(userRef, {
         uid,
-        email,
-        displayName,
+        username: cleanUsername,
+        displayName: cleanUsername,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       const existing = snap.data() as DocumentData;
-      if (existing.email !== email || existing.displayName !== displayName) {
+      if (existing.username !== cleanUsername) {
         await updateDoc(userRef, {
-          email,
-          displayName,
+          username: cleanUsername,
+          displayName: cleanUsername,
           updatedAt: serverTimestamp(),
         });
       }

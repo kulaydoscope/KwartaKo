@@ -93,9 +93,7 @@ export function Layout({
     setMobileMenuOpen(false);
   };
 
-  const userDisplay =
-    user?.displayName?.trim() ||
-    (user?.email ? user.email.split('@')[0] : 'Account');
+  const userDisplay = user?.username ? `@${user.username}` : 'Account';
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex">
@@ -191,11 +189,9 @@ export function Layout({
                 <p className="font-medium text-slate-800 dark:text-slate-200 truncate">
                   {userDisplay}
                 </p>
-                {user.email && (
-                  <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
-                    {user.email}
-                  </p>
-                )}
+                <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                  Cloud Account
+                </p>
               </div>
               <button
                 type="button"
@@ -283,11 +279,9 @@ export function Layout({
                     <p className="font-medium text-slate-800 dark:text-slate-200 truncate">
                       {userDisplay}
                     </p>
-                    {user.email && (
-                      <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
-                        {user.email}
-                      </p>
-                    )}
+                    <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                      Cloud Account
+                    </p>
                   </div>
                   <button
                     type="button"

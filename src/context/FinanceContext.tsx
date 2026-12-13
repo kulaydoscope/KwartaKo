@@ -7,16 +7,6 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import {
-  createUserWithEmailAndPassword,
-  onAuthStateChanged,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updateProfile,
-  type User,
-} from 'firebase/auth';
-import { serverTimestamp } from 'firebase/firestore';
 import type {
   AppBackupPayload,
   AppPreferences,
@@ -36,7 +26,7 @@ import {
   financeStorage,
   readCachedTheme,
 } from '../services/storage';
-import { auth, formatAuthError, googleProvider } from '../services/firebase';
+import { setActiveUser } from '../services/firebase';
 import {
   buildCategoryPayload,
   buildDeliveryPayload,
@@ -62,6 +52,11 @@ import {
 } from '../utils/futureExpenseLogic';
 import { mergeBackupData } from '../utils/exportImport';
 import { getManilaTodayISO } from '../utils/manilaDate';
+
+export interface AppUser {
+  userId: string;
+  username: string;
+}
 
 export interface TransactionInput {
   type: TransactionType;
@@ -142,7 +137,7 @@ function markUidMigrated(uid: string): void {
 
 interface FinanceContextValue {
   authReady: boolean;
-  user: User | null;
+  user: AppUser | null;
   isLoading: boolean;
   isSyncing: boolean;
   isOnline: boolean;
@@ -154,12 +149,11 @@ interface FinanceContextValue {
   confirmMergeLocalMigration: () => Promise<void>;
   dismissLocalMigration: () => void;
   localBackupCount: number;
-  signInWithGoogle: () => Promise<{ ok: boolean; error?: string }>;
-  signInWithEmail: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
-  registerWithEmail: (
-    email: string,
+  loginWithUsername: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  registerWithUsername: (
+    username: string,
     password: string,
-    displayName: string
+    confirmPassword: string
   ) => Promise<{ ok: boolean; error?: string }>;
   signOutAccount: () => Promise<void>;
   todayIso: string;
@@ -227,7 +221,7 @@ function resolveEffectiveLinkMode(input: {
 
 export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<AppUser | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isOnline, setIsOnline] = useState(
@@ -259,7 +253,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [defaultCategories, customCategories]
   );
 
-  // Amount target registry for Floating Calculator "Use Result"
   const targetsRef = useRef<Map<string, AmountTargetRegistration>>(new Map());
   const lastFocusedTargetIdRef = useRef<string | null>(null);
 
@@ -331,7 +324,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(interval);
   }, []);
 
-  // Inspect pre-existing local IndexedDB records for migration notice
   useEffect(() => {
     let active = true;
     financeStorage
@@ -354,25 +346,34 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Auth Readiness Gate
+  // Check auth session on mount
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-      if (!nextUser) {
-        setTransactions([]);
-        setDeliveries([]);
-        setFutureExpenses([]);
-        setCustomCategories([]);
-        setPendingLocalMigration(null);
-        setSyncError(null);
+    let active = true;
+    fetch('/api/auth/me')
+      .then((res) => res.json())
+      .then((data: { user: AppUser | null }) => {
+        if (!active) return;
+        setUser(data.user);
+        setActiveUser(data.user);
+        setAuthReady(true);
+        if (!data.user) {
+          setIsLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setUser(null);
+        setActiveUser(null);
+        setAuthReady(true);
         setIsLoading(false);
-      }
-    });
-    return () => unsubscribe();
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // Real-Time Cloud Firestore Sync + Safe Non-Destructive Local Migration
+  // Real-Time Cloud Firestore Sync + Local Migration
   useEffect(() => {
     if (!authReady || !user) return;
 
@@ -435,7 +436,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         setIsLoading(false);
       }
 
-      if (migrationChecked || isUidMigrated(user.uid)) return;
+      if (migrationChecked || isUidMigrated(user.userId)) return;
       migrationChecked = true;
 
       try {
@@ -473,7 +474,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           unmigratedCustomCats.length;
 
         if (totalNewLocal === 0 && !hasBudgetToMigrate) {
-          markUidMigrated(user.uid);
+          markUidMigrated(user.userId);
           return;
         }
 
@@ -492,9 +493,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         };
 
         if (!cloudHasExistingRecords) {
-          const result = await migrateLocalDataToCloud(user.uid, migrationPayload, existingCloud);
+          const result = await migrateLocalDataToCloud(user.userId, migrationPayload, existingCloud);
           if (!active) return;
-          markUidMigrated(user.uid);
+          markUidMigrated(user.userId);
           const migratedCount =
             result.migratedTransactions +
             result.migratedFutureExpenses +
@@ -525,10 +526,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     setIsLoading(true);
     setSyncError(null);
 
-    ensureUserProfile(user)
+    ensureUserProfile(user.userId, user.username)
       .then(() => {
         if (!active) return;
-        unsubCloud = subscribeToUserCloudData(user.uid, {
+        unsubCloud = subscribeToUserCloudData(user.userId, {
           onTransactions: (items, pending) => {
             if (!active) return;
             latestCloud.tx = items;
@@ -613,11 +614,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         hasPreferencesDoc: true,
       };
       const result = await migrateLocalDataToCloud(
-        user.uid,
+        user.userId,
         pendingLocalMigration.data,
         existingCloud
       );
-      markUidMigrated(user.uid);
+      markUidMigrated(user.userId);
       setPendingLocalMigration(null);
       const count =
         result.migratedTransactions +
@@ -634,7 +635,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const dismissLocalMigration = useCallback(() => {
     if (user) {
-      markUidMigrated(user.uid);
+      markUidMigrated(user.userId);
     }
     setPendingLocalMigration(null);
   }, [user]);
@@ -644,48 +645,66 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   // ---- Authentication Actions ----
 
-  const signInWithGoogle = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
-    try {
-      await signInWithPopup(auth, googleProvider);
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: formatAuthError(err) };
-    }
-  }, []);
-
-  const signInWithEmail = useCallback(
-    async (email: string, password: string): Promise<{ ok: boolean; error?: string }> => {
+  const loginWithUsername = useCallback(
+    async (username: string, password: string): Promise<{ ok: boolean; error?: string }> => {
       try {
-        await signInWithEmailAndPassword(auth, email, password);
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Login failed.' };
+        }
+        setUser(data.user);
+        setActiveUser(data.user);
         return { ok: true };
       } catch (err) {
-        return { ok: false, error: formatAuthError(err) };
+        return { ok: false, error: err instanceof Error ? err.message : 'Login failed.' };
       }
     },
     []
   );
 
-  const registerWithEmail = useCallback(
+  const registerWithUsername = useCallback(
     async (
-      email: string,
+      username: string,
       password: string,
-      displayName: string
+      confirmPassword: string
     ): Promise<{ ok: boolean; error?: string }> => {
       try {
-        const cred = await createUserWithEmailAndPassword(auth, email, password);
-        if (displayName.trim()) {
-          await updateProfile(cred.user, { displayName: displayName.trim().slice(0, 120) });
+        const res = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password, confirmPassword }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Registration failed.' };
         }
+        setUser(data.user);
+        setActiveUser(data.user);
         return { ok: true };
       } catch (err) {
-        return { ok: false, error: formatAuthError(err) };
+        return { ok: false, error: err instanceof Error ? err.message : 'Registration failed.' };
       }
     },
     []
   );
 
   const signOutAccount = useCallback(async () => {
-    await signOut(auth);
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Ignore
+    }
+    setUser(null);
+    setActiveUser(null);
+    setTransactions([]);
+    setDeliveries([]);
+    setFutureExpenses([]);
+    setCustomCategories([]);
   }, []);
 
   const runCloudTask = useCallback((promise: Promise<void>) => {
@@ -712,7 +731,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       };
       setTransactions((prev) => [record, ...prev]);
       if (user) {
-        runCloudTask(saveTransactionToCloud(user.uid, record, true));
+        runCloudTask(saveTransactionToCloud(user.userId, record, true));
       }
       return record;
     },
@@ -743,7 +762,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           kind: 'update',
           collectionName: 'transactions',
           docId: id,
-          data: buildTransactionPayload(user.uid, updatedTx, false),
+          data: buildTransactionPayload(user.userId, updatedTx, false),
         });
       }
 
@@ -769,14 +788,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'update',
               collectionName: 'futureExpenses',
               docId: updatedFe.id,
-              data: buildFutureExpensePayload(user.uid, updatedFe, false),
+              data: buildFutureExpensePayload(user.userId, updatedFe, false),
             });
           }
         }
       }
 
       if (user && ops.length > 0) {
-        runCloudTask(commitCloudBatch(user.uid, ops));
+        runCloudTask(commitCloudBatch(user.userId, ops));
       }
     },
     [user, transactions, futureExpenses, runCloudTask]
@@ -812,7 +831,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'update',
               collectionName: 'futureExpenses',
               docId: revertedFe.id,
-              data: buildFutureExpensePayload(user.uid, revertedFe, false),
+              data: buildFutureExpensePayload(user.userId, revertedFe, false),
             });
           }
         }
@@ -837,7 +856,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'update',
               collectionName: 'deliveries',
               docId: updatedDel.id,
-              data: buildDeliveryPayload(user.uid, updatedDel, false),
+              data: buildDeliveryPayload(user.userId, updatedDel, false),
             });
           }
         }
@@ -845,9 +864,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
       if (user && ops.length > 0) {
         if (ops.length === 1) {
-          runCloudTask(deleteTransactionFromCloud(user.uid, id));
+          runCloudTask(deleteTransactionFromCloud(user.userId, id));
         } else {
-          runCloudTask(commitCloudBatch(user.uid, ops));
+          runCloudTask(commitCloudBatch(user.userId, ops));
         }
       }
     },
@@ -873,12 +892,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setFutureExpenses((prev) => [record, ...prev]);
       if (user) {
         runCloudTask(
-          commitCloudBatch(user.uid, [
+          commitCloudBatch(user.userId, [
             {
               kind: 'set',
               collectionName: 'futureExpenses',
               docId: record.id,
-              data: buildFutureExpensePayload(user.uid, record, true),
+              data: buildFutureExpensePayload(user.userId, record, true),
             },
           ])
         );
@@ -912,7 +931,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           kind: 'update',
           collectionName: 'futureExpenses',
           docId: id,
-          data: buildFutureExpensePayload(user.uid, updatedFe, false),
+          data: buildFutureExpensePayload(user.userId, updatedFe, false),
         });
       }
 
@@ -934,14 +953,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'update',
               collectionName: 'transactions',
               docId: updatedTx.id,
-              data: buildTransactionPayload(user.uid, updatedTx, false),
+              data: buildTransactionPayload(user.userId, updatedTx, false),
             });
           }
         }
       }
 
       if (user && ops.length > 0) {
-        runCloudTask(commitCloudBatch(user.uid, ops));
+        runCloudTask(commitCloudBatch(user.userId, ops));
       }
     },
     [user, futureExpenses, transactions, runCloudTask]
@@ -997,13 +1016,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           kind: existingLinkedTx ? 'update' : 'set',
           collectionName: 'transactions',
           docId: expenseId,
-          data: buildTransactionPayload(user.uid, actualTx, !existingLinkedTx),
+          data: buildTransactionPayload(user.userId, actualTx, !existingLinkedTx),
         });
         ops.push({
           kind: 'update',
           collectionName: 'futureExpenses',
           docId: id,
-          data: buildFutureExpensePayload(user.uid, updatedFe, false),
+          data: buildFutureExpensePayload(user.userId, updatedFe, false),
         });
       }
 
@@ -1023,14 +1042,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'update',
               collectionName: 'deliveries',
               docId: updatedDel.id,
-              data: buildDeliveryPayload(user.uid, updatedDel, false),
+              data: buildDeliveryPayload(user.userId, updatedDel, false),
             });
           }
         }
       }
 
       if (user && ops.length > 0) {
-        runCloudTask(commitCloudBatch(user.uid, ops));
+        runCloudTask(commitCloudBatch(user.userId, ops));
       }
     },
     [user, futureExpenses, transactions, deliveries, todayIso, runCloudTask]
@@ -1067,7 +1086,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           kind: 'update',
           collectionName: 'futureExpenses',
           docId: id,
-          data: buildFutureExpensePayload(user.uid, updatedFe, false),
+          data: buildFutureExpensePayload(user.userId, updatedFe, false),
         });
       }
 
@@ -1087,14 +1106,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'update',
               collectionName: 'deliveries',
               docId: updatedDel.id,
-              data: buildDeliveryPayload(user.uid, updatedDel, false),
+              data: buildDeliveryPayload(user.userId, updatedDel, false),
             });
           }
         }
       }
 
       if (user && ops.length > 0) {
-        runCloudTask(commitCloudBatch(user.uid, ops));
+        runCloudTask(commitCloudBatch(user.userId, ops));
       }
     },
     [user, futureExpenses, transactions, deliveries, runCloudTask]
@@ -1132,7 +1151,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             kind: 'update',
             collectionName: 'futureExpenses',
             docId: id,
-            data: buildFutureExpensePayload(user.uid, updatedFe, false),
+            data: buildFutureExpensePayload(user.userId, updatedFe, false),
           },
           ...removedTxIds.map((txId) => ({
             kind: 'delete' as const,
@@ -1140,7 +1159,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             docId: txId,
           })),
         ];
-        runCloudTask(commitCloudBatch(user.uid, ops));
+        runCloudTask(commitCloudBatch(user.userId, ops));
       }
     },
     [user, futureExpenses, transactions, runCloudTask]
@@ -1159,12 +1178,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setFutureExpenses((prev) => prev.map((fe) => (fe.id === id ? updatedFe : fe)));
       if (user) {
         runCloudTask(
-          commitCloudBatch(user.uid, [
+          commitCloudBatch(user.userId, [
             {
               kind: 'update',
               collectionName: 'futureExpenses',
               docId: id,
-              data: buildFutureExpensePayload(user.uid, updatedFe, false),
+              data: buildFutureExpensePayload(user.userId, updatedFe, false),
             },
           ])
         );
@@ -1211,7 +1230,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
                 kind: 'update',
                 collectionName: 'transactions',
                 docId: unlinkedTx.id,
-                data: buildTransactionPayload(user.uid, unlinkedTx, false),
+                data: buildTransactionPayload(user.userId, unlinkedTx, false),
               });
             }
           }
@@ -1238,14 +1257,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'update',
               collectionName: 'deliveries',
               docId: updatedDel.id,
-              data: buildDeliveryPayload(user.uid, updatedDel, false),
+              data: buildDeliveryPayload(user.userId, updatedDel, false),
             });
           }
         }
       }
 
       if (user && ops.length > 0) {
-        runCloudTask(commitCloudBatch(user.uid, ops));
+        runCloudTask(commitCloudBatch(user.userId, ops));
       }
     },
     [user, futureExpenses, transactions, deliveries, runCloudTask]
@@ -1289,7 +1308,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           kind: 'set',
           collectionName: 'deliveries',
           docId: deliveryId,
-          data: buildDeliveryPayload(user.uid, delivery, true),
+          data: buildDeliveryPayload(user.userId, delivery, true),
         });
       }
 
@@ -1301,7 +1320,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             kind: 'set',
             collectionName: 'transactions',
             docId: linkedExpenseId,
-            data: buildTransactionPayload(user.uid, linkedExpense, true),
+            data: buildTransactionPayload(user.userId, linkedExpense, true),
           });
         }
       } else if (mode === 'future' && linkedFutureExpenseId) {
@@ -1312,13 +1331,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             kind: 'set',
             collectionName: 'futureExpenses',
             docId: linkedFutureExpenseId,
-            data: buildFutureExpensePayload(user.uid, linkedFuture, true),
+            data: buildFutureExpensePayload(user.userId, linkedFuture, true),
           });
         }
       }
 
       if (user && ops.length > 0) {
-        runCloudTask(commitCloudBatch(user.uid, ops));
+        runCloudTask(commitCloudBatch(user.userId, ops));
       }
 
       return delivery;
@@ -1410,7 +1429,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'update',
               collectionName: 'transactions',
               docId: updatedTx.id,
-              data: buildTransactionPayload(user.uid, updatedTx, false),
+              data: buildTransactionPayload(user.userId, updatedTx, false),
             });
           }
         } else {
@@ -1422,7 +1441,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'set',
               collectionName: 'transactions',
               docId: newTx.id,
-              data: buildTransactionPayload(user.uid, newTx, true),
+              data: buildTransactionPayload(user.userId, newTx, true),
             });
           }
         }
@@ -1456,7 +1475,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'update',
               collectionName: 'futureExpenses',
               docId: updatedFe.id,
-              data: buildFutureExpensePayload(user.uid, updatedFe, false),
+              data: buildFutureExpensePayload(user.userId, updatedFe, false),
             });
           }
           if (existingFe.status === 'Paid' && existingFe.linkedExpenseId) {
@@ -1477,7 +1496,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
                   kind: 'update',
                   collectionName: 'transactions',
                   docId: updatedSyncedTx.id,
-                  data: buildTransactionPayload(user.uid, updatedSyncedTx, false),
+                  data: buildTransactionPayload(user.userId, updatedSyncedTx, false),
                 });
               }
             }
@@ -1494,7 +1513,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'set',
               collectionName: 'futureExpenses',
               docId: newFe.id,
-              data: buildFutureExpensePayload(user.uid, newFe, true),
+              data: buildFutureExpensePayload(user.userId, newFe, true),
             });
           }
         }
@@ -1540,9 +1559,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           kind: 'update',
           collectionName: 'deliveries',
           docId: id,
-          data: buildDeliveryPayload(user.uid, finalDelivery, false),
+          data: buildDeliveryPayload(user.userId, finalDelivery, false),
         });
-        runCloudTask(commitCloudBatch(user.uid, ops));
+        runCloudTask(commitCloudBatch(user.userId, ops));
       }
     },
     [user, deliveries, transactions, futureExpenses, runCloudTask]
@@ -1617,7 +1636,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
                 kind: 'update',
                 collectionName: 'futureExpenses',
                 docId: updatedFe.id,
-                data: buildFutureExpensePayload(user.uid, updatedFe, false),
+                data: buildFutureExpensePayload(user.userId, updatedFe, false),
               });
             }
           }
@@ -1637,7 +1656,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
                   kind: 'update',
                   collectionName: 'transactions',
                   docId: updatedTx.id,
-                  data: buildTransactionPayload(user.uid, updatedTx, false),
+                  data: buildTransactionPayload(user.userId, updatedTx, false),
                 });
               }
             }
@@ -1669,7 +1688,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
                 kind: 'update',
                 collectionName: 'transactions',
                 docId: updatedTx.id,
-                data: buildTransactionPayload(user.uid, updatedTx, false),
+                data: buildTransactionPayload(user.userId, updatedTx, false),
               });
             }
           }
@@ -1677,7 +1696,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (user && ops.length > 0) {
-        runCloudTask(commitCloudBatch(user.uid, ops));
+        runCloudTask(commitCloudBatch(user.userId, ops));
       }
     },
     [user, deliveries, transactions, futureExpenses, runCloudTask]
@@ -1702,7 +1721,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       };
       setCustomCategories((prev) => [...prev, newCat]);
       if (user) {
-        runCloudTask(saveCategoryToCloud(user.uid, newCat));
+        runCloudTask(saveCategoryToCloud(user.userId, newCat));
       }
       return { ok: true };
     },
@@ -1715,7 +1734,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       if (!target || target.isDefault) return;
       setCustomCategories((prev) => prev.filter((c) => c.id !== id));
       if (user) {
-        runCloudTask(deleteCategoryFromCloud(user.uid, id));
+        runCloudTask(deleteCategoryFromCloud(user.userId, id));
       }
     },
     [user, categories, runCloudTask]
@@ -1727,7 +1746,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setPreferences(next);
       applyThemeToDom(theme);
       if (user) {
-        runCloudTask(savePreferencesToCloud(user.uid, next));
+        runCloudTask(savePreferencesToCloud(user.userId, next));
       }
     },
     [user, preferences, runCloudTask]
@@ -1742,7 +1761,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const next: AppPreferences = { ...preferences, monthlyBudgetCentavos: centavos };
       setPreferences(next);
       if (user) {
-        runCloudTask(savePreferencesToCloud(user.uid, next));
+        runCloudTask(savePreferencesToCloud(user.userId, next));
       }
     },
     [user, preferences, runCloudTask]
@@ -1781,29 +1800,29 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'set' as const,
               collectionName: 'transactions' as const,
               docId: sanitizeFirestoreId(t.id, 'tx'),
-              data: buildTransactionPayload(user.uid, t, true),
+              data: buildTransactionPayload(user.userId, t, true),
             })),
             ...payload.deliveries.map((d) => ({
               kind: 'set' as const,
               collectionName: 'deliveries' as const,
               docId: sanitizeFirestoreId(d.id, 'del'),
-              data: buildDeliveryPayload(user.uid, d, true),
+              data: buildDeliveryPayload(user.userId, d, true),
             })),
             ...nextFuture.map((f) => ({
               kind: 'set' as const,
               collectionName: 'futureExpenses' as const,
               docId: sanitizeFirestoreId(f.id, 'fexp'),
-              data: buildFutureExpensePayload(user.uid, f, true),
+              data: buildFutureExpensePayload(user.userId, f, true),
             })),
             ...nextCustomCats.map((c) => ({
               kind: 'set' as const,
               collectionName: 'categories' as const,
               docId: sanitizeFirestoreId(c.id, 'cat'),
-              data: buildCategoryPayload(user.uid, c, true),
+              data: buildCategoryPayload(user.userId, c, true),
             })),
           ];
           runCloudTask(
-            commitCloudBatch(user.uid, ops).then(() => savePreferencesToCloud(user.uid, nextPrefs))
+            commitCloudBatch(user.userId, ops).then(() => savePreferencesToCloud(user.userId, nextPrefs))
           );
         }
 
@@ -1837,7 +1856,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'set' as const,
               collectionName: 'transactions' as const,
               docId: sanitizeFirestoreId(t.id, 'tx'),
-              data: buildTransactionPayload(user.uid, t, true),
+              data: buildTransactionPayload(user.userId, t, true),
             })),
           ...merged.deliveries
             .filter((d) => !existingDelIds.has(d.id))
@@ -1845,7 +1864,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'set' as const,
               collectionName: 'deliveries' as const,
               docId: sanitizeFirestoreId(d.id, 'del'),
-              data: buildDeliveryPayload(user.uid, d, true),
+              data: buildDeliveryPayload(user.userId, d, true),
             })),
           ...merged.futureExpenses
             .filter((f) => !existingFeIds.has(f.id))
@@ -1853,7 +1872,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'set' as const,
               collectionName: 'futureExpenses' as const,
               docId: sanitizeFirestoreId(f.id, 'fexp'),
-              data: buildFutureExpensePayload(user.uid, f, true),
+              data: buildFutureExpensePayload(user.userId, f, true),
             })),
           ...nextCustomCats
             .filter((c) => !existingCatIds.has(c.id))
@@ -1861,11 +1880,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               kind: 'set' as const,
               collectionName: 'categories' as const,
               docId: sanitizeFirestoreId(c.id, 'cat'),
-              data: buildCategoryPayload(user.uid, c, true),
+              data: buildCategoryPayload(user.userId, c, true),
             })),
         ];
         if (ops.length > 0) {
-          runCloudTask(commitCloudBatch(user.uid, ops));
+          runCloudTask(commitCloudBatch(user.userId, ops));
         }
       }
 
@@ -1912,7 +1931,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         })),
       ];
       runCloudTask(
-        commitCloudBatch(user.uid, ops).then(() => savePreferencesToCloud(user.uid, nextPrefs))
+        commitCloudBatch(user.userId, ops).then(() => savePreferencesToCloud(user.userId, nextPrefs))
       );
     }
 
@@ -1955,9 +1974,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       confirmMergeLocalMigration,
       dismissLocalMigration,
       localBackupCount,
-      signInWithGoogle,
-      signInWithEmail,
-      registerWithEmail,
+      loginWithUsername,
+      registerWithUsername,
       signOutAccount,
       todayIso,
       transactions,
@@ -2009,9 +2027,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       confirmMergeLocalMigration,
       dismissLocalMigration,
       localBackupCount,
-      signInWithGoogle,
-      signInWithEmail,
-      registerWithEmail,
+      loginWithUsername,
+      registerWithUsername,
       signOutAccount,
       todayIso,
       transactions,
@@ -2050,9 +2067,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       clearAllData,
     ]
   );
-
-  // Unused serverTimestamp import guard if needed anywhere
-  void serverTimestamp;
 
   return <FinanceContext.Provider value={value}>{children}</FinanceContext.Provider>;
 }

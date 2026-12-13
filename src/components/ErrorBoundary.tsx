@@ -1,7 +1,5 @@
 import React from 'react';
 import { AlertTriangle, LogOut, RefreshCw } from 'lucide-react';
-import { signOut } from 'firebase/auth';
-import { auth } from '../services/firebase';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -73,7 +71,9 @@ export class ErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={() => {
-                void signOut(auth).finally(() => window.location.reload());
+                void fetch('/api/auth/logout', { method: 'POST' }).finally(() =>
+                  window.location.reload()
+                );
               }}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-sm font-medium text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800"
             >

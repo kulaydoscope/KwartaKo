@@ -1,22 +1,16 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Lock, Mail, Moon, ShieldCheck, Sun, User } from 'lucide-react';
+import { Eye, EyeOff, Lock, Moon, ShieldCheck, Sun, User } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import { KwartaKoLogo } from './KwartaKoLogo';
 
 export function AuthView() {
-  const {
-    preferences,
-    setTheme,
-    signInWithGoogle,
-    signInWithEmail,
-    registerWithEmail,
-    localBackupCount,
-  } = useFinance();
+  const { preferences, setTheme, loginWithUsername, registerWithUsername, localBackupCount } =
+    useFinance();
 
   const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [displayName, setDisplayName] = useState('');
-  const [email, setEmail] = useState('');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -24,17 +18,22 @@ export function AuthView() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    const trimmedEmail = email.trim();
-    if (!trimmedEmail) {
-      setError('Please enter your email address.');
+
+    const cleanUser = username.trim().toLowerCase();
+    if (!cleanUser || cleanUser.length < 3) {
+      setError('Username must be at least 3 characters long.');
       return;
     }
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
+    if (!/^[a-zA-Z0-9_]+$/.test(cleanUser)) {
+      setError('Username can only contain letters, numbers, and underscores.');
       return;
     }
-    if (mode === 'register' && !displayName.trim()) {
-      setError('Please enter your name.');
+    if (!password || password.length < 6) {
+      setError('Password must be at least 6 characters long.');
+      return;
+    }
+    if (mode === 'register' && password !== confirmPassword) {
+      setError('Passwords do not match.');
       return;
     }
 
@@ -42,21 +41,8 @@ export function AuthView() {
     try {
       const res =
         mode === 'login'
-          ? await signInWithEmail(trimmedEmail, password)
-          : await registerWithEmail(trimmedEmail, password, displayName.trim());
-      if (!res.ok && res.error) {
-        setError(res.error);
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleGoogleSignIn = async () => {
-    setError('');
-    setSubmitting(true);
-    try {
-      const res = await signInWithGoogle();
+          ? await loginWithUsername(cleanUser, password)
+          : await registerWithUsername(cleanUser, password, confirmPassword);
       if (!res.ok && res.error) {
         setError(res.error);
       }
@@ -108,7 +94,7 @@ export function AuthView() {
                 {mode === 'login' ? 'Sign in to KwartaKo' : 'Create your KwartaKo account'}
               </h1>
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                Sync your peso income, expenses, budgets, and Shopee deliveries securely across all devices.
+                Sync your peso income, expenses, budgets, and Shopee deliveries securely with your username.
               </p>
             </div>
 
@@ -130,41 +116,6 @@ export function AuthView() {
                 {error}
               </div>
             )}
-
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={handleGoogleSignIn}
-              className="w-full inline-flex items-center justify-center gap-3 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-sm font-medium text-slate-800 dark:text-white transition-colors disabled:opacity-60"
-            >
-              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="#4285F4"
-                  d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                />
-                <path
-                  fill="#34A853"
-                  d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-                />
-                <path
-                  fill="#FBBC05"
-                  d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-                />
-                <path
-                  fill="#EA4335"
-                  d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-                />
-              </svg>
-              <span>Continue with Google</span>
-            </button>
-
-            <div className="relative flex items-center">
-              <div className="flex-1 border-t border-slate-200 dark:border-slate-800" />
-              <span className="px-3 text-xs text-slate-400 dark:text-slate-500">
-                or use email &amp; password
-              </span>
-              <div className="flex-1 border-t border-slate-200 dark:border-slate-800" />
-            </div>
 
             <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
               <button
@@ -198,46 +149,24 @@ export function AuthView() {
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-4">
-              {mode === 'register' && (
-                <div>
-                  <label
-                    htmlFor="auth-name"
-                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    Full Name
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="auth-name"
-                      type="text"
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
-                      placeholder="Juan Dela Cruz"
-                      autoComplete="name"
-                      className="w-full pl-10 pr-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#00A651]"
-                    />
-                  </div>
-                </div>
-              )}
-
               <div>
                 <label
-                  htmlFor="auth-email"
+                  htmlFor="auth-username"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
                 >
-                  Email Address
+                  Username *
                 </label>
                 <div className="relative">
-                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
-                    id="auth-email"
-                    type="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="you@example.com"
-                    autoComplete="email"
+                    id="auth-username"
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="e.g. juan_delacruz"
+                    autoComplete="username"
                     className="w-full pl-10 pr-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#00A651]"
+                    autoFocus
                   />
                 </div>
               </div>
@@ -247,7 +176,7 @@ export function AuthView() {
                   htmlFor="auth-password"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
                 >
-                  Password
+                  Password *
                 </label>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -271,6 +200,29 @@ export function AuthView() {
                 </div>
               </div>
 
+              {mode === 'register' && (
+                <div>
+                  <label
+                    htmlFor="auth-confirm-password"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    Confirm Password *
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="auth-confirm-password"
+                      type={showPassword ? 'text' : 'password'}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                      autoComplete="new-password"
+                      className="w-full pl-10 pr-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#00A651]"
+                    />
+                  </div>
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={submitting}
@@ -290,7 +242,7 @@ export function AuthView() {
       </main>
 
       <footer className="max-w-5xl w-full mx-auto text-center text-xs text-slate-400 dark:text-slate-500 py-2">
-        KwartaKo · Philippine Peso (₱) · Real-Time Cloud Sync
+        KwartaKo · Philippine Peso (₱) · Secure Username &amp; Password Cloud Sync
       </footer>
     </div>
   );
